@@ -115,8 +115,8 @@ class TicketFlowTests(TicketFlowTestCase):
                 return_value=SimpleNamespace(id=95001),
             ),
             patch(
-                'ysupport.bot.client.hydrate_persisted_team_handoff_states',
-                return_value=2,
+                'ysupport.bot.client.hydrate_persisted_ticket_work',
+                return_value=(2, []),
             ) as hydrate,
             patch.object(bot.telegram_handoffs, "start", return_value=True) as start,
             patch.object(

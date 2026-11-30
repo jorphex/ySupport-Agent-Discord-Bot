@@ -28,7 +28,6 @@ from ysupport.bot.state import (
     uncommitted_ticket_payloads,
     BotRunContext,
     bug_report_debounce_channels,
-    channel_intent_after_button,
     conversation_threads,
     get_or_create_ticket_investigation_job,
     last_bot_reply_ts_by_channel,
@@ -37,10 +36,8 @@ from ysupport.bot.state import (
     pending_ticket_sources,
     deferred_ticket_reply_input_ids,
     persist_ticket_state,
-    recover_ticket_channel_from_runtime_stop,
     remember_team_handoff_followup,
     remember_team_handoff_notice,
-    stopped_channels,
     TeamHandoffNotice,
     team_handoff_notice_by_channel,
     TicketInvestigationJob,
@@ -249,6 +246,13 @@ def _merge_pending_ticket_payload(
     pending_messages[channel_id] = f"{existing_text}\n{text}" if existing_text else text
     pending_attachments_by_channel[channel_id] = _dedupe_attachment_payloads(
         pending_attachments_by_channel.get(channel_id, []) + attachments
+    )
+
+
+def _ticket_input_source(message: discord.Message) -> TicketInputSource:
+    return TicketInputSource(
+        message.id, (message.content or "").strip(), _attachment_payloads_from_message(message),
+        edited_at=getattr(message, "edited_at", None),
     )
 
 
@@ -712,22 +716,6 @@ def _build_public_run_context(
     )
 
 
-def _record_button_requested_intent(
-    *,
-    channel_id: int,
-    investigation_job: TicketInvestigationJob,
-) -> str | None:
-    current_intent = channel_intent_after_button.pop(channel_id, None)
-    if current_intent:
-        logging.info(
-            "Message in %s is a follow-up to button intent: %s",
-            channel_id,
-            current_intent,
-        )
-        investigation_job.record_requested_intent(current_intent)
-    return current_intent
-
-
 def _build_ticket_run_context(
     *,
     channel_id: int,
@@ -822,29 +810,6 @@ def _classify_ticket_message_action(
     if ticket_owner_user_id is None:
         return "process"
     return "ignore"
-
-
-def _maybe_recover_runtime_stopped_ticket_for_message(
-    *,
-    channel_id: int,
-    author: discord.abc.User,
-    ticket_owner_user_id: int | None,
-) -> bool:
-    if channel_id not in stopped_channels:
-        return False
-    if ticket_owner_user_id is not None:
-        if author.id != ticket_owner_user_id:
-            return False
-    elif _is_support_staff_member(author):
-        return False
-    recovered = recover_ticket_channel_from_runtime_stop(channel_id)
-    if recovered:
-        logging.info(
-            "Recovered runtime-stopped ticket %s on new owner-side message from %s.",
-            channel_id,
-            getattr(author, "name", author.id),
-        )
-    return recovered
 
 
 async def _build_recent_channel_history_fallback(

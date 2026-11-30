@@ -2,6 +2,11 @@
 
 ## Automatic ticket replies
 
+The owner can type before or after choosing a category. ySupport can send one
+reminder while waiting for a choice. Choosing an automated category starts
+intake with the owner's recent messages and screenshots, or shows the category
+prompt when the ticket has no details yet.
+
 The bot normally collects messages for two seconds. The classifier checks the
 request before Codex runs. Each turn gets the current request, response schema,
 and tool map.
@@ -16,8 +21,9 @@ The bot retries with the revised input. Each transaction hash keeps the chain
 identified by its explorer link or an explicit statement. A correction can
 update the chain for one receipt.
 
-After restart, the next ticket interaction restores unfinished input in a fresh
-Codex session. The restart itself sends no reply.
+After a restart, ySupport checks Discord and resumes an eligible first request
+that was still queued. The next ticket interaction restores other unfinished
+input in a fresh Codex session.
 
 ## Staff takeover and private handoffs
 

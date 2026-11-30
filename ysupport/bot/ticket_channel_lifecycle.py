@@ -12,11 +12,15 @@ from ysupport.integrations.handoff import build_archived_handoff_notice, edit_ha
 from ysupport.bot.state import (
     cancel_handoff_delivery,
     cancel_pending_ticket_task,
+    channels_awaiting_initial_button_press,
     clear_team_handoff_notice,
     clear_ticket_channel_state,
+    initial_ticket_prompt_by_channel,
     last_bot_reply_ts_by_channel,
     mark_ticket_awaiting_initial_button,
+    persist_ticket_state,
     remember_ticket_owner_user_id,
+    stopped_channels,
     team_handoff_notice_by_channel,
 )
 from ysupport.bot.views import InitialInquiryView
@@ -37,10 +41,13 @@ async def initialize_ticket_channel(channel: discord.abc.GuildChannel) -> None:
         channel.id,
     )
     clear_ticket_channel_state(channel.id, keep_stopped=False, delete_persisted=True)
+    mark_ticket_awaiting_initial_button(channel.id)
     await cancel_pending_ticket_task(channel.id)
     await cancel_handoff_delivery(channel.id)
     await asyncio.sleep(1.5)
     ticket_owner_user_id = await _detect_ticket_owner_user_id(channel)
+    if channel.id not in channels_awaiting_initial_button_press or channel.id in stopped_channels:
+        return
     if ticket_owner_user_id is not None:
         remember_ticket_owner_user_id(channel.id, ticket_owner_user_id)
     else:
@@ -49,10 +56,14 @@ async def initialize_ticket_channel(channel: discord.abc.GuildChannel) -> None:
             channel.id,
         )
 
+    await send_initial_ticket_welcome(channel, project_context)
+
+
+async def send_initial_ticket_welcome(channel: discord.TextChannel, project_context: str) -> None:
     welcome_message = (
         f"Welcome to {project_context.capitalize()} Support!\n\n\n"
         "Press a category button below to get started.\n"
-        "You can share more details after making a selection.\n\n\n"
+        "You can share details now or after you choose a category.\n\n\n"
         "To process your request accurately, please wait for my response after "
         "you see the *'ySupport is typing...'* indicator before sending another "
         "message.\n\n"
@@ -65,10 +76,13 @@ async def initialize_ticket_channel(channel: discord.abc.GuildChannel) -> None:
         await channel.send(
             welcome_message,
             view=InitialInquiryView(),
+            nonce=f"w:{channel.id}",
             suppress_embeds=True,
         )
-        last_bot_reply_ts_by_channel[channel.id] = datetime.now(timezone.utc)
-        mark_ticket_awaiting_initial_button(channel.id)
+        if channel.id in channels_awaiting_initial_button_press and channel.id not in stopped_channels:
+            last_bot_reply_ts_by_channel[channel.id] = datetime.now(timezone.utc)
+            initial_ticket_prompt_by_channel[channel.id] = "ready"
+            persist_ticket_state(channel.id)
     except discord.Forbidden:
         logging.error(
             "Missing permissions to send initial message with buttons in %s",
@@ -81,6 +95,7 @@ async def initialize_ticket_channel(channel: discord.abc.GuildChannel) -> None:
             exc,
             exc_info=True,
         )
+
 
 async def clear_deleted_ticket_channel(channel: discord.abc.GuildChannel) -> None:
     if not isinstance(channel, discord.TextChannel):

@@ -9,6 +9,7 @@ import discord
 
 from ysupport import config
 from ysupport.tools import yearn_targets
+from ysupport.bot import state
 from ysupport.bot.state import (
     BotRunContext,
     clear_team_handoff_notice,
@@ -706,9 +707,10 @@ class TicketBotWalletFlowTests(unittest.IsolatedAsyncioTestCase):
             clear_team_handoff_notice(channel_id)
             clear_ticket_investigation_job(channel_id)
 
-    async def test_process_ticket_message_runtime_error_preserves_ticket_context(self) -> None:
+    async def test_runtime_error_pauses_owner_retries_and_allows_staff_summon(self) -> None:
         channel_id = 68
         fake_channel = _FakeDiscordChannel(channel_id)
+        fake_channel.category = SimpleNamespace(id=1)
 
         class _FailingExecutor:
             async def execute_turn(self_inner, request: TicketTurnRequest, hooks=None):
@@ -732,31 +734,61 @@ class TicketBotWalletFlowTests(unittest.IsolatedAsyncioTestCase):
         job.record_requested_intent("investigate_issue")
         last_bot_reply_ts_by_channel.pop(channel_id, None)
 
-        async def fake_send_long_message(channel, message, **kwargs):
-            await channel.send(message, **kwargs)
+        owner = SimpleNamespace(id=123, name="owner", bot=False)
+
+        def message(message_id, author, content):
+            entry = SimpleNamespace(
+                id=message_id, channel=fake_channel, author=author, content=content,
+                reference=None, attachments=[],
+            )
+            fake_channel.history_messages.append(entry)
+            return entry
+
+        async def send_failure_notice(channel, text, **kwargs):
+            saved = state._read_json(state._TICKET_STATE_DIR / f"{channel_id}.json")
+            self.assertEqual(saved["stop_reason"], "runtime_error")
+            await bot.on_message(message(100, owner, "What should I do now?"))
+            await channel.send(text, **kwargs)
 
         try:
-            with patch('ysupport.bot.client.send_long_message', new=fake_send_long_message):
-                with patch('ysupport.bot.client.discord.TextChannel', _FakeDiscordChannel):
+            with (
+                patch.object(config, "CATEGORY_CONTEXT_MAP", {1: "yearn"}),
+                patch('ysupport.bot.client.discord.TextChannel', _FakeDiscordChannel),
+            ):
+                with patch('ysupport.bot.client.send_long_message', new=send_failure_notice):
                     await bot.process_ticket_message(channel_id, run_context)
+                await bot.on_message(message(101, owner, "Here is more detail."))
 
-            self.assertEqual(fake_channel.sent_messages, ["An unexpected error occurred."])
-            self.assertIn(channel_id, stopped_channels)
-            self.assertEqual(stop_reasons_by_channel[channel_id], "runtime_error")
-            self.assertEqual(ticket_owner_user_id_by_channel[channel_id], 123)
-            self.assertEqual(last_wallet_by_channel[channel_id], "0xabc")
-            self.assertIn(channel_id, ticket_investigation_jobs)
-            self.assertIsNone(team_handoff_notice_by_channel.get(channel_id))
-            self.assertEqual(
-                conversation_threads[channel_id],
-                [{"role": "user", "content": "Earlier context"}],
-            )
+                self.assertEqual(fake_channel.sent_messages, [
+                    "I couldn't complete this request. Please continue with the support team here.",
+                ])
+                self.assertNotIn(channel_id, state.pending_tasks)
+                self.assertIn(channel_id, stopped_channels)
+                self.assertEqual(stop_reasons_by_channel[channel_id], "runtime_error")
+                self.assertEqual(ticket_owner_user_id_by_channel[channel_id], 123)
+                self.assertEqual(last_wallet_by_channel[channel_id], "0xabc")
+                self.assertIn(channel_id, ticket_investigation_jobs)
+                self.assertIsNone(team_handoff_notice_by_channel.get(channel_id))
+                self.assertEqual(
+                    conversation_threads[channel_id], [{"role": "user", "content": "Earlier context"}],
+                )
+
+                staff = SimpleNamespace(
+                    id=456, name="staff", bot=False, guild_permissions=SimpleNamespace(administrator=True),
+                )
+                with patch(
+                    'ysupport.bot.client._run_internal_instruction_turn',
+                    return_value=SimpleNamespace(reply="Staff-directed reply.", conversation_history=[]),
+                ) as run_staff_turn:
+                    await bot.on_message(message(102, staff, "y: reply to the latest detail"))
+                    await state.pending_tasks[channel_id]
+                    run_staff_turn.assert_awaited_once()
+                    self.assertIn(
+                        {"role": "user", "content": "Here is more detail."},
+                        run_staff_turn.await_args.kwargs["current_history_override"],
+                    )
+                self.assertEqual(fake_channel.sent_messages[-1], "Staff-directed reply.")
+                self.assertIn(channel_id, stopped_channels)
         finally:
-            pending_messages.pop(channel_id, None)
-            conversation_threads.pop(channel_id, None)
-            last_wallet_by_channel.pop(channel_id, None)
-            ticket_owner_user_id_by_channel.pop(channel_id, None)
-            last_bot_reply_ts_by_channel.pop(channel_id, None)
-            stopped_channels.discard(channel_id)
-            stop_reasons_by_channel.pop(channel_id, None)
-            clear_ticket_investigation_job(channel_id)
+            await bot.close()
+            state.clear_ticket_channel_state(channel_id, delete_persisted=True)

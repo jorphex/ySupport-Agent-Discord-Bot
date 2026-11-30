@@ -9,8 +9,6 @@ from ysupport import config
 from ysupport.bot.state import (
     clear_ticket_investigation_job,
     get_or_create_ticket_investigation_job,
-    stopped_channels,
-    stop_reasons_by_channel,
 )
 from ysupport.integrations.handoff import (
     strip_handoff_placeholder,
@@ -19,7 +17,6 @@ from ysupport.execution.context import merge_explicit_evidence
 from ysupport.bot.discord_support_runtime import (
     _classify_ticket_message_action,
     _extract_ticket_owner_user_id_from_messages,
-    _maybe_recover_runtime_stopped_ticket_for_message,
 )
 
 
@@ -157,103 +154,6 @@ class RoutingTests(unittest.TestCase):
             strip_handoff_placeholder(text),
             "Main difference from Aave:\n- Flex uses fixed rates.\n- Aave uses variable rates.",
         )
-
-    @patch('ysupport.bot.discord_support_runtime._is_support_staff_member')
-    def test_runtime_stopped_ticket_recovers_for_owner_message(
-        self,
-        mock_is_support_staff_member,
-    ) -> None:
-        mock_is_support_staff_member.return_value = False
-        channel_id = 77
-        owner = SimpleNamespace(id=1, name="owner")
-        stopped_channels.add(channel_id)
-        stop_reasons_by_channel[channel_id] = "runtime_error"
-        try:
-            self.assertTrue(
-                _maybe_recover_runtime_stopped_ticket_for_message(
-                    channel_id=channel_id,
-                    author=owner,
-                    ticket_owner_user_id=1,
-                )
-            )
-            self.assertNotIn(channel_id, stopped_channels)
-            self.assertNotIn(channel_id, stop_reasons_by_channel)
-        finally:
-            stopped_channels.discard(channel_id)
-            stop_reasons_by_channel.pop(channel_id, None)
-
-    @patch('ysupport.bot.discord_support_runtime._is_support_staff_member')
-    def test_runtime_stopped_ticket_recovers_for_known_owner_with_contributor_role(
-        self,
-        mock_is_support_staff_member,
-    ) -> None:
-        mock_is_support_staff_member.return_value = True
-        channel_id = 177
-        owner = SimpleNamespace(id=1, name="owner")
-        stopped_channels.add(channel_id)
-        stop_reasons_by_channel[channel_id] = "runtime_error"
-        try:
-            self.assertTrue(
-                _maybe_recover_runtime_stopped_ticket_for_message(
-                    channel_id=channel_id,
-                    author=owner,
-                    ticket_owner_user_id=1,
-                )
-            )
-            self.assertNotIn(channel_id, stopped_channels)
-            self.assertNotIn(channel_id, stop_reasons_by_channel)
-        finally:
-            stopped_channels.discard(channel_id)
-            stop_reasons_by_channel.pop(channel_id, None)
-
-    @patch('ysupport.bot.discord_support_runtime._is_support_staff_member')
-    def test_runtime_stopped_ticket_does_not_recover_for_non_owner_contributor(
-        self,
-        mock_is_support_staff_member,
-    ) -> None:
-        mock_is_support_staff_member.return_value = True
-        channel_id = 277
-        contributor = SimpleNamespace(id=2, name="contributor")
-        stopped_channels.add(channel_id)
-        stop_reasons_by_channel[channel_id] = "runtime_error"
-        try:
-            self.assertFalse(
-                _maybe_recover_runtime_stopped_ticket_for_message(
-                    channel_id=channel_id,
-                    author=contributor,
-                    ticket_owner_user_id=1,
-                )
-            )
-            self.assertIn(channel_id, stopped_channels)
-            self.assertEqual(stop_reasons_by_channel[channel_id], "runtime_error")
-        finally:
-            stopped_channels.discard(channel_id)
-            stop_reasons_by_channel.pop(channel_id, None)
-
-    @patch('ysupport.bot.discord_support_runtime._is_support_staff_member')
-    def test_boundary_stopped_ticket_does_not_recover_for_owner_message(
-        self,
-        mock_is_support_staff_member,
-    ) -> None:
-        mock_is_support_staff_member.return_value = False
-        channel_id = 78
-        owner = SimpleNamespace(id=1, name="owner")
-        stopped_channels.add(channel_id)
-        stop_reasons_by_channel[channel_id] = "boundary_stop"
-        try:
-            self.assertFalse(
-                _maybe_recover_runtime_stopped_ticket_for_message(
-                    channel_id=channel_id,
-                    author=owner,
-                    ticket_owner_user_id=1,
-                )
-            )
-            self.assertIn(channel_id, stopped_channels)
-            self.assertEqual(stop_reasons_by_channel[channel_id], "boundary_stop")
-        finally:
-            stopped_channels.discard(channel_id)
-            stop_reasons_by_channel.pop(channel_id, None)
-
 
     def test_merge_explicit_evidence_does_not_infer_chain_from_substring(self) -> None:
         channel_id = 30

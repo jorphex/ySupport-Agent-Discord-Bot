@@ -558,8 +558,8 @@ class TicketFlowTests(TicketFlowTestCase):
             self.assertEqual(
                 channel.sent_messages,
                 [
-                    "I couldn't deliver my complete response. Please send a new "
-                    "message to retry."
+                    "I couldn't deliver my complete response. Please continue "
+                    "with the support team here."
                 ],
             )
         finally:

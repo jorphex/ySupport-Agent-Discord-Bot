@@ -1,13 +1,13 @@
 import asyncio
 from contextlib import suppress
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import importlib
 import logging
 import re
 import time
 from datetime import datetime, timezone, timedelta
-from typing import Any, List
+from typing import Any, List, Literal
 from weakref import WeakValueDictionary
 
 import discord
@@ -35,14 +35,12 @@ from ysupport.bot.discord_support_runtime import (
     _execute_ticket_turn,
     _handoff_delivery_failure_reply,
     _is_support_staff_member,
-    _maybe_recover_runtime_stopped_ticket_for_message,
     _message_text_for_turn,
     _normalize_staff_summon_prompt,
     _notify_handoff,
     _outer_support_boundary_result,
     _public_workflow_name,
     _queue_ticket_source,
-    _record_button_requested_intent,
     _record_waiting_for_team_followup,
     _refresh_discord_attachment_urls,
     _remember_sent_handoff_notice,
@@ -55,6 +53,7 @@ from ysupport.bot.discord_support_runtime import (
     _send_ticket_handoff_notice,
     _set_pending_ticket_sources,
     _ticket_debounce_seconds,
+    _ticket_input_source,
     _ticket_source_payload,
     _ticket_workflow_name,
     _waiting_for_team_reply,
@@ -65,6 +64,7 @@ from ysupport.integrations.handoff import (
 from ysupport.bot.state import (
     active_ticket_executor_tasks,
     active_ticket_payloads,
+    apply_initial_button_intent,
     uncommitted_ticket_payloads,
     BotRunContext,
     PublicConversation,
@@ -72,7 +72,9 @@ from ysupport.bot.state import (
     TicketInputSource,
     InvestigationEvidence,
     channels_awaiting_initial_button_press,
+    channel_intent_after_button,
     bug_report_debounce_channels,
+    claim_initial_ticket_input,
     clear_public_conversation,
     conversation_threads,
     deferred_ticket_reply_input_ids,
@@ -81,7 +83,9 @@ from ysupport.bot.state import (
     history_discord_offsets_by_channel,
     hydrate_public_conversation,
     hydrate_ticket_state,
-    hydrate_persisted_team_handoff_states,
+    hydrate_persisted_ticket_work,
+    initial_ticket_message_ids,
+    initial_ticket_prompt_by_channel,
     is_ticket_waiting_for_team,
     last_bot_reply_ts_by_channel,
     mark_ticket_channel_stopped,
@@ -96,6 +100,7 @@ from ysupport.bot.state import (
     remember_ticket_owner_user_id,
     remember_team_handoff_followup,
     replace_ticket_history,
+    restored_initial_ticket_message_ids,
     retained_handoff_attachments,
     reset_ticket_channel_for_terminal_reply,
     reset_public_codex_session,
@@ -110,6 +115,7 @@ from ysupport.bot.ticket_intake import TicketIntakeState, prepare_ticket_turn_in
 from ysupport.bot.ticket_channel_lifecycle import (
     clear_deleted_ticket_channel,
     initialize_ticket_channel,
+    send_initial_ticket_welcome,
 )
 from ysupport.bot.telegram_handoff_controller import TelegramHandoffController
 from ysupport.execution.json_endpoint import (
@@ -118,6 +124,7 @@ from ysupport.execution.json_endpoint import (
     prune_codex_support_sessions,
 )
 from ysupport.execution.codex_support_attachments import attachment_is_image
+from ysupport.execution.contracts import PRIVATE_TICKET_CONTEXT_LIMIT
 from ysupport.execution.context import (
     build_contextual_hints,
     merge_explicit_evidence,
@@ -157,11 +164,20 @@ class _TicketDraft:
         self.previous_intake.apply(channel_id)
 
 
+@dataclass
+class _InitialTicketRead:
+    owner_id: int
+    sources: dict[int, TicketInputSource] = field(default_factory=dict)
+    revisions: list[tuple[set[int], discord.RawMessageUpdateEvent | None]] = field(default_factory=list)
+
+
 class TicketBot(discord.Client):
     def __init__(self, *, intents: discord.Intents, **options):
         super().__init__(intents=intents, **options)
         self._ticket_steering: dict[int, tuple[asyncio.Task, TicketSteeringInbox]] = {}
         self._ticket_drafts: dict[int, _TicketDraft] = {}
+        self._opening_ticket_channels: set[int] = set()
+        self._initial_ticket_reads: dict[int, _InitialTicketRead] = {}
         self._state_cleanup_task: asyncio.Task[None] | None = None
         self._public_turn_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         self.investigation_json_endpoint = build_ticket_execution_json_endpoint()
@@ -188,17 +204,135 @@ class TicketBot(discord.Client):
         logging.info(f"Monitoring Yearn Ticket Category ID: {config.YEARN_TICKET_CATEGORY_ID}")
         logging.info(f"Support User ID for triggers: {config.PUBLIC_TRIGGER_USER_IDS}")
         logging.info(f"Yearn Public Trigger: '{config.YEARN_PUBLIC_TRIGGER_CHAR}'")
-        hydrated_handoffs = hydrate_persisted_team_handoff_states()
+        hydrated_handoffs, queued_channels = hydrate_persisted_ticket_work()
         logging.info(
             "Hydrated %s persisted Telegram handoff state(s) before polling.",
             hydrated_handoffs,
         )
+        self._resume_initial_ticket_turns(queued_channels)
         telegram_started = self.telegram_handoffs.start()
         if self._state_cleanup_task is None or self._state_cleanup_task.done():
             self._state_cleanup_task = asyncio.create_task(
                 self._state_cleanup_loop()
             )
         logging.info("Telegram handoff reply loop initialized: %s", telegram_started)
+
+    def _resume_initial_ticket_turns(self, channel_ids: list[int]) -> None:
+        for channel_id in channel_ids:
+            category_id = self._ticket_category_id(channel_id)
+            if (
+                category_id is None
+                or channel_id in stopped_channels
+                or channel_id in channels_awaiting_initial_button_press
+                or channel_id in team_handoff_notice_by_channel
+                or is_ticket_waiting_for_team(channel_id)
+                or not pending_messages.get(channel_id)
+            ):
+                continue
+            task = pending_tasks.get(channel_id)
+            if task is not None and not task.done():
+                continue
+            owner_id = ticket_owner_user_id_by_channel.get(channel_id)
+            intent = channel_intent_after_button.get(channel_id)
+            if owner_id is not None and intent is not None:
+                self._start_initial_ticket_turn(channel_id, category_id, owner_id, intent)
+
+    def _ticket_category_id(self, channel_id: int) -> int | None:
+        channel = self.get_channel(channel_id)
+        if not isinstance(channel, discord.TextChannel) or (category := channel.category) is None:
+            return None
+        return category.id if category.id in config.CATEGORY_CONTEXT_MAP else None
+
+    @staticmethod
+    def _can_read_ticket_history(channel: discord.TextChannel) -> bool:
+        member = channel.guild.me
+        return member is not None and channel.permissions_for(member).read_message_history
+
+    def _start_initial_ticket_turn(self, channel_id: int, category_id: int, owner_id: int, intent: str) -> None:
+        run_context = _build_ticket_run_context(
+            channel_id=channel_id, category_id=category_id,
+            conversation_owner_id=owner_id, initial_button_intent=intent,
+        )
+        pending_tasks[channel_id] = asyncio.create_task(self.process_ticket_message(channel_id, run_context))
+
+    async def _reconcile_restored_initial_input(
+        self, channel_id: int, run_context: BotRunContext, saved_ids: set[int],
+    ) -> bool:
+        channel = self.get_channel(channel_id)
+        if not isinstance(channel, discord.TextChannel) or self._ticket_category_id(channel_id) != run_context.category_id:
+            return False
+        if not self._can_read_ticket_history(channel):
+            logging.warning("Cannot read Discord history for recovered ticket %s.", channel_id)
+            return False
+        owner_id = run_context.conversation_owner_id
+        if owner_id is None:
+            return False
+        current_sources: dict[int, TicketInputSource] = {}
+        resolved_members: dict[int, discord.abc.User] = {}
+        after = discord.Object(id=min(saved_ids) - 1)
+        staff_took_over = False
+        read = _InitialTicketRead(owner_id)
+        self._initial_ticket_reads[channel_id] = read
+        try:
+            async for message in channel.history(after=after, oldest_first=True, limit=None):
+                author = message.author
+                if author.bot:
+                    continue
+                if author.id == owner_id:
+                    current_sources[message.id] = _ticket_input_source(message)
+                    continue
+                if isinstance(author, discord.User):
+                    if author.id not in resolved_members:
+                        try:
+                            resolved_members[author.id] = await channel.guild.fetch_member(author.id)
+                        except discord.NotFound:
+                            resolved_members[author.id] = author
+                    author = resolved_members[author.id]
+                if _classify_ticket_message_action(
+                    author=author, content=message.content, ticket_owner_user_id=owner_id, stopped=False,
+                ) == "staff_takeover":
+                    staff_took_over = True
+                    break
+        except (discord.HTTPException, asyncio.TimeoutError, OSError):
+            logging.warning("Could not reconcile recovered ticket %s with Discord.", channel_id, exc_info=True)
+            return False
+        finally:
+            self._initial_ticket_reads.pop(channel_id, None)
+
+        if (
+            pending_tasks.get(channel_id) is not asyncio.current_task()
+            or self._ticket_category_id(channel_id) != run_context.category_id
+            or ticket_owner_user_id_by_channel.get(channel_id) != owner_id
+            or channel_id in stopped_channels
+            or channel_id in team_handoff_notice_by_channel
+            or is_ticket_waiting_for_team(channel_id)
+            or not self._can_read_ticket_history(channel)
+        ):
+            return False
+        if staff_took_over:
+            pending_tasks.pop(channel_id, None)
+            await take_over_ticket_for_staff(channel_id)
+            return False
+
+        queued_sources = {
+            source.message_id: source for source in pending_ticket_sources.get(channel_id, [])
+            if source.message_id is not None
+        }
+        for message_id in saved_ids - queued_sources.keys():
+            current_sources.pop(message_id, None)
+        for message_id, source in queued_sources.items():
+            current = current_sources.get(message_id)
+            if current is None:
+                if message_id not in saved_ids:
+                    current_sources[message_id] = source
+            elif source.edited_at is not None and (current.edited_at is None or source.edited_at > current.edited_at):
+                current_sources[message_id] = source
+        self._apply_initial_ticket_revisions(read, current_sources)
+        initial_ticket_message_ids.setdefault(channel_id, set()).update(current_sources)
+        _set_pending_ticket_sources(channel_id, [current_sources[key] for key in sorted(current_sources)])
+        if not pending_messages.get(channel_id) and persist_ticket_state(channel_id):
+            restored_initial_ticket_message_ids.pop(channel_id, None)
+        return True
 
     async def close(self) -> None:
         await self.telegram_handoffs.close()
@@ -244,7 +378,82 @@ class TicketBot(discord.Client):
             await asyncio.sleep(cleanup_interval_seconds)
 
     async def on_guild_channel_create(self, channel: discord.abc.GuildChannel):
-        await initialize_ticket_channel(channel)
+        if channel.id in self._opening_ticket_channels:
+            return
+        self._opening_ticket_channels.add(channel.id)
+        try:
+            await initialize_ticket_channel(channel)
+        finally:
+            self._opening_ticket_channels.discard(channel.id)
+
+    async def select_initial_ticket_category(
+        self, channel: discord.TextChannel, owner_id: int, intent: str | None,
+    ) -> Literal["queued", "prompt", "busy", "unavailable"]:
+        channel_id = channel.id
+        if blocked := self._initial_ticket_category_blocker(channel, owner_id):
+            return blocked
+        if channel_id in self._initial_ticket_reads:
+            return "unavailable"
+        if intent is None:
+            channels_awaiting_initial_button_press.discard(channel_id)
+            initial_ticket_prompt_by_channel.pop(channel_id, None)
+            mark_ticket_channel_stopped(channel_id, reason="boundary_stop")
+            logging.info("Redirected business inquiry in ticket %s.", channel_id)
+            return "prompt"
+
+        read = _InitialTicketRead(owner_id)
+        self._initial_ticket_reads[channel_id] = read
+        try:
+            if not self._can_read_ticket_history(channel):
+                raise PermissionError("Missing Discord ticket history access.")
+            history = {
+                message.id: _ticket_input_source(message)
+                async for message in channel.history(limit=PRIVATE_TICKET_CONTEXT_LIMIT)
+                if message.author.id == owner_id and not message.author.bot
+            }
+            if blocked := self._initial_ticket_category_blocker(channel, owner_id):
+                return blocked
+            if not self._can_read_ticket_history(channel):
+                raise PermissionError("Discord ticket history access changed during category intake.")
+            # Gateway arrivals can overlap the read. The Discord history response
+            # supplies the latest copy for IDs it contains.
+            sources = {**read.sources, **history}
+            self._apply_initial_ticket_revisions(read, sources)
+            batch = [sources[message_id] for message_id in sorted(sources) if sources[message_id].text]
+            initial_ticket_message_ids[channel_id] = set(sources)
+            _set_pending_ticket_sources(channel_id, batch)
+            investigating = intent == "investigate_issue"
+            try:
+                apply_initial_button_intent(
+                    channel_id, intent,
+                    investigation_mode="collecting" if investigating else "waiting_for_user",
+                    bug_report_debounce=investigating,
+                )
+            except OSError:
+                initial_ticket_message_ids.pop(channel_id, None)
+                _discard_pending_ticket_payload(channel_id)
+                raise
+            stats.record("tickets_opted_in", ticket_id=channel_id)
+            logging.info("Ticket %s selected category %s with %s queued messages.", channel_id, intent, len(batch))
+            if batch:
+                self._start_initial_ticket_turn(channel_id, channel.category.id, owner_id, intent)
+            return "queued" if batch else "prompt"
+        finally:
+            self._initial_ticket_reads.pop(channel_id, None)
+
+    def _initial_ticket_category_blocker(
+        self, channel: discord.TextChannel, owner_id: int,
+    ) -> Literal["busy", "unavailable"] | None:
+        if not (
+            channel.id in channels_awaiting_initial_button_press
+            and channel.id not in stopped_channels
+            and ticket_owner_user_id_by_channel.get(channel.id) == owner_id
+            and channel.category is not None
+            and channel.category.id in config.CATEGORY_CONTEXT_MAP
+        ):
+            return "unavailable"
+        task = pending_tasks.get(channel.id)
+        return "busy" if task is not None and not task.done() else None
 
     async def _handle_public_trigger_message(
         self,
@@ -526,10 +735,25 @@ class TicketBot(discord.Client):
         except asyncio.CancelledError:
             logging.debug(f"Processing task for channel {channel_id} cancelled (new message arrived).")
             return None, [], []
+        current_task = asyncio.current_task()
+        if saved_ids := restored_initial_ticket_message_ids.get(channel_id):
+            if not await self._reconcile_restored_initial_input(channel_id, run_context, saved_ids):
+                if pending_tasks.get(channel_id) is current_task:
+                    pending_tasks.pop(channel_id, None)
+                return None, [], []
+        if pending_messages.get(channel_id) and (intent := channel_intent_after_button.get(channel_id)):
+            # A saved first turn is recoverable until processing can produce output.
+            category_id = self._ticket_category_id(channel_id)
+            if category_id is None or category_id != run_context.category_id or not claim_initial_ticket_input(channel_id):
+                if pending_tasks.get(channel_id) is current_task:
+                    pending_tasks.pop(channel_id, None)
+                logging.warning("Leaving first input queued for ticket %s.", channel_id)
+                return None, [], []
+            run_context.initial_button_intent = intent
+            get_or_create_ticket_investigation_job(channel_id).record_requested_intent(intent)
         aggregated_text = pending_messages.pop(channel_id, None)
         attachments = pending_attachments_by_channel.pop(channel_id, [])
         sources = pending_ticket_sources.pop(channel_id, [])
-        current_task = asyncio.current_task()
         if aggregated_text and current_task is not None:
             active_ticket_payloads[channel_id] = (
                 current_task,
@@ -544,6 +768,7 @@ class TicketBot(discord.Client):
         channel_id: int,
         current_task: asyncio.Task | None,
         run_context: BotRunContext,
+        retrying_revision: bool = False,
     ) -> None:
         if pending_tasks.get(channel_id) is not current_task:
             return
@@ -574,7 +799,7 @@ class TicketBot(discord.Client):
         followup_context = _build_ticket_run_context(
             channel_id=channel_id,
             category_id=run_context.category_id,
-            initial_button_intent=None,
+            initial_button_intent=run_context.initial_button_intent if retrying_revision else None,
             conversation_owner_id=run_context.conversation_owner_id,
         )
         pending_tasks[channel_id] = asyncio.create_task(
@@ -896,11 +1121,8 @@ class TicketBot(discord.Client):
                     ticket_owner_user_id,
                     channel_id,
                 )
-        _maybe_recover_runtime_stopped_ticket_for_message(
-            channel_id=channel_id,
-            author=message.author,
-            ticket_owner_user_id=ticket_owner_user_id,
-        )
+        if message.id in initial_ticket_message_ids.get(channel_id, ()):
+            return
         action = _classify_ticket_message_action(
             author=message.author,
             content=message.content,
@@ -964,6 +1186,9 @@ class TicketBot(discord.Client):
             summon_prompt = _normalize_staff_summon_prompt(message.content)
             if summon_prompt is None:
                 return
+            if pending_messages.get(channel_id) and not claim_initial_ticket_input(channel_id):
+                logging.error("Could not replace saved first input with a staff request in ticket %s.", channel_id)
+                return
             was_stopped = channel_id in stopped_channels
             investigation_job = get_or_create_ticket_investigation_job(channel_id)
             summon_run_context = _build_ticket_run_context(
@@ -1001,20 +1226,40 @@ class TicketBot(discord.Client):
             )
 
         if channel_id in channels_awaiting_initial_button_press:
+            read = self._initial_ticket_reads.get(channel_id)
+            if read is not None:
+                if message.author.id == read.owner_id:
+                    read.sources[message.id] = _ticket_input_source(message)
+                return
+            prompt = initial_ticket_prompt_by_channel.get(channel_id, "ready")
+            if prompt == "pending":
+                if channel_id not in self._opening_ticket_channels:
+                    self._opening_ticket_channels.add(channel_id)
+                    try:
+                        await send_initial_ticket_welcome(
+                            message.channel, config.CATEGORY_CONTEXT_MAP[message.channel.category.id],
+                        )
+                    finally:
+                        self._opening_ticket_channels.discard(channel_id)
+                return
+            if prompt == "reminded":
+                return
+            initial_ticket_prompt_by_channel[channel_id] = "reminded"
+            persist_ticket_state(channel_id)
             try:
                 await message.reply(
-                    "Please select an option from the buttons on my previous message to get started.",
+                    "Pick a category above and I’ll use what you’ve already shared.",
                     delete_after=20,
                     mention_author=False,
                     suppress_embeds=True,
                 )
-                last_bot_reply_ts_by_channel[channel_id] = datetime.now(timezone.utc)
-                persist_ticket_state(channel_id)
+                if channel_id in channels_awaiting_initial_button_press:
+                    last_bot_reply_ts_by_channel[channel_id] = datetime.now(timezone.utc)
+                    persist_ticket_state(channel_id)
             except Exception:
                 pass
             return
 
-        investigation_job = get_or_create_ticket_investigation_job(channel_id)
         if action == "process" and is_ticket_waiting_for_team(channel_id):
             _record_waiting_for_team_followup(channel_id, message)
             if _should_ack_waiting_for_team(channel_id):
@@ -1028,10 +1273,7 @@ class TicketBot(discord.Client):
                 except Exception:
                     pass
             return
-        current_intent_from_map = _record_button_requested_intent(
-            channel_id=channel_id,
-            investigation_job=investigation_job,
-        )
+        current_intent_from_map = channel_intent_after_button.get(channel_id)
         ticket_run_context = _build_ticket_run_context(
             channel_id=channel_id,
             category_id=message.channel.category.id,
@@ -1043,8 +1285,7 @@ class TicketBot(discord.Client):
             return
         logging.info(f"Processing ticket message in {channel_id} from {message.author.name} (Context: {ticket_run_context.project_context}, Intent: {current_intent_from_map})")
 
-        message_attachments = _attachment_payloads_from_message(message)
-        source = TicketInputSource(message.id, (message.content or "").strip(), message_attachments)
+        source = _ticket_input_source(message)
         existing_task = pending_tasks.get(channel_id)
         if existing_task and not existing_task.done():
             draft = self._ticket_drafts.get(channel_id)
@@ -1353,8 +1594,7 @@ class TicketBot(discord.Client):
                             _retire_uncommitted_ticket_payload(channel_id)
                             self._restore_draft_input(channel_id, draft)
                             return
-                        final_reply = "An unexpected error occurred."
-                        should_stop_processing = True
+                        final_reply = "I couldn't complete this request. Please continue with the support team here."
                         stop_reason = "runtime_error"
                     finally:
                         steering.closed = True
@@ -1367,6 +1607,23 @@ class TicketBot(discord.Client):
                 active_payload = active_ticket_payloads.get(channel_id)
                 if active_payload is not None and active_payload[0] is current_task:
                     active_ticket_payloads.pop(channel_id, None)
+
+                if stop_reason == "runtime_error":
+                    self._ticket_drafts.pop(channel_id, None)
+                    _discard_pending_ticket_payload(channel_id)
+                    bug_report_debounce_channels.discard(channel_id)
+                    reset_ticket_codex_session(channel_id)
+                    mark_ticket_channel_stopped(channel_id, reason="runtime_error")
+                    try:
+                        await send_long_message(channel, final_reply)
+                    except Exception:
+                        logging.warning(
+                            "Could not send runtime failure notice in ticket %s.", channel_id, exc_info=True,
+                        )
+                    else:
+                        last_bot_reply_ts_by_channel[channel_id] = datetime.now(timezone.utc)
+                        persist_ticket_state(channel_id)
+                    return
 
                 if proposed_job is not None and not handoff_state_committed and self._defer_ticket_reply_for_followups(
                     channel_id, [*current_history, {"role": "user", "content": aggregated_text}], attachments,
@@ -1382,9 +1639,8 @@ class TicketBot(discord.Client):
                     self._ticket_drafts.pop(channel_id, None)
                     await send_long_message(channel, final_reply, view=reply_view)
                     deferred_ticket_reply_input_ids.pop(channel_id, None)
-                    if stop_reason != "runtime_error":
-                        started_at = discord.utils.snowflake_time(first_input_id) if first_input_id is not None else None
-                        stats.record_reply("ticket_auto_replies", started_at, ticket_id=channel_id)
+                    started_at = discord.utils.snowflake_time(first_input_id) if first_input_id is not None else None
+                    stats.record_reply("ticket_auto_replies", started_at, ticket_id=channel_id)
                     if proposed_job is not None and not handoff_state_committed:
                         investigation_job.apply_snapshot(proposed_job)
                         if proposed_history is not None:
@@ -1429,8 +1685,8 @@ class TicketBot(discord.Client):
                                 "details while you wait."
                                 if handoff_state_committed
                                 else (
-                                    "I couldn't deliver my complete response. Please send "
-                                    "a new message to retry."
+                                    "I couldn't deliver my complete response. Please continue "
+                                    "with the support team here."
                                 )
                             ),
                             suppress_embeds=True,
@@ -1455,6 +1711,7 @@ class TicketBot(discord.Client):
                 channel_id=channel_id,
                 current_task=current_task,
                 run_context=run_context,
+                retrying_revision=draft is not None and draft.revised,
             )
 
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel):
@@ -1462,24 +1719,19 @@ class TicketBot(discord.Client):
         await clear_deleted_ticket_channel(channel)
 
     def _revise_ticket_sources(self, channel_id: int, ids: set[int], edit: discord.RawMessageUpdateEvent | None = None) -> None:
+        if self._ticket_category_id(channel_id) is not None:
+            hydrate_ticket_state(channel_id)
         if channel_id in stopped_channels:
             return
+        if read := self._initial_ticket_reads.get(channel_id):
+            read.revisions.append((ids, edit))
         draft = self._ticket_drafts.get(channel_id)
         queued = pending_ticket_sources.get(channel_id, [])
         changed = False
         for source in [*(draft.sources if draft else []), *queued]:
             if source.message_id not in ids:
                 continue
-            if edit is None:
-                content, attachments = "", []
-            else:
-                content = source.content
-                if "content" in edit.data and not source.carried_attachment:
-                    content = (edit.message.content or "").strip()
-                attachments = _attachment_payloads_from_message(edit.message) if "attachments" in edit.data else source.attachments
-            if content != source.content or _attachment_identity(attachments) != _attachment_identity(source.attachments):
-                source.content, source.attachments = content, attachments
-                changed = True
+            changed |= self._revise_ticket_source(source, edit)
         if changed:
             if draft:
                 draft.revised = True
@@ -1490,6 +1742,30 @@ class TicketBot(discord.Client):
                         payloads[channel_id] = (payload[0], text, attachments)
             _set_pending_ticket_sources(channel_id, queued)
             persist_ticket_state(channel_id)
+
+    @staticmethod
+    def _revise_ticket_source(source: TicketInputSource, edit: discord.RawMessageUpdateEvent | None) -> bool:
+        if edit is None:
+            content, attachments = "", []
+        else:
+            edited_at = getattr(edit.message, "edited_at", None)
+            if edited_at is not None:
+                if source.edited_at is not None and edited_at <= source.edited_at:
+                    return False
+                source.edited_at = edited_at
+            content = source.content
+            if "content" in edit.data and not source.carried_attachment:
+                content = (edit.message.content or "").strip()
+            attachments = _attachment_payloads_from_message(edit.message) if "attachments" in edit.data else source.attachments
+        if content == source.content and _attachment_identity(attachments) == _attachment_identity(source.attachments):
+            return False
+        source.content, source.attachments = content, attachments
+        return True
+
+    def _apply_initial_ticket_revisions(self, read: _InitialTicketRead, sources: dict[int, TicketInputSource]) -> None:
+        for ids, edit in read.revisions:
+            for message_id in ids & sources.keys():
+                self._revise_ticket_source(sources[message_id], edit)
 
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent):
         self._revise_ticket_sources(payload.channel_id, {payload.message_id}, payload)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
@@ -164,6 +165,7 @@ class TicketInputSource:
     content: str
     attachments: list[dict[str, Any]]
     carried_attachment: bool = False
+    edited_at: datetime | None = None
 
     @property
     def text(self) -> str:
@@ -194,6 +196,9 @@ uncommitted_ticket_payloads: Dict[
     tuple[asyncio.Task, str, List[Dict[str, Any]]],
 ] = {}
 channels_awaiting_initial_button_press: set[int] = set()
+initial_ticket_prompt_by_channel: dict[int, Literal["pending", "ready", "reminded"]] = {}
+initial_ticket_message_ids: dict[int, set[int]] = {}
+restored_initial_ticket_message_ids: dict[int, set[int]] = {}
 channel_intent_after_button: Dict[int, str] = {}
 bug_report_debounce_channels: set[int] = set()
 
@@ -249,6 +254,7 @@ def get_or_create_ticket_investigation_job(channel_id: int) -> TicketInvestigati
 
 def mark_ticket_awaiting_initial_button(channel_id: int) -> None:
     channels_awaiting_initial_button_press.add(channel_id)
+    initial_ticket_prompt_by_channel[channel_id] = "pending"
     persist_ticket_state(channel_id)
 
 
@@ -260,8 +266,11 @@ def apply_initial_button_intent(
     bug_report_debounce: bool = False,
 ) -> TicketInvestigationJob:
     channels_awaiting_initial_button_press.discard(channel_id)
+    prompt = initial_ticket_prompt_by_channel.pop(channel_id, None)
     channel_intent_after_button[channel_id] = intent_category
-    job = get_or_create_ticket_investigation_job(channel_id)
+    previous_job = ticket_investigation_jobs.get(channel_id)
+    job = deepcopy(previous_job) if previous_job is not None else TicketInvestigationJob(channel_id=channel_id)
+    ticket_investigation_jobs[channel_id] = job
     job.record_requested_intent(intent_category)
     if investigation_mode == "collecting":
         job.begin_collecting()
@@ -273,18 +282,38 @@ def apply_initial_button_intent(
         bug_report_debounce_channels.add(channel_id)
     else:
         bug_report_debounce_channels.discard(channel_id)
-    persist_ticket_state(channel_id)
-    return job
+    if persist_ticket_state(channel_id):
+        return job
+    channels_awaiting_initial_button_press.add(channel_id)
+    if prompt is not None:
+        initial_ticket_prompt_by_channel[channel_id] = prompt
+    channel_intent_after_button.pop(channel_id, None)
+    bug_report_debounce_channels.discard(channel_id)
+    if previous_job is None:
+        ticket_investigation_jobs.pop(channel_id, None)
+    else:
+        ticket_investigation_jobs[channel_id] = previous_job
+    raise OSError("Could not save the initial ticket selection.")
+
+
+def claim_initial_ticket_input(channel_id: int) -> bool:
+    intent = channel_intent_after_button.pop(channel_id, None)
+    if intent is None or persist_ticket_state(channel_id):
+        restored_initial_ticket_message_ids.pop(channel_id, None)
+        return True
+    channel_intent_after_button[channel_id] = intent
+    return False
 
 
 def clear_ticket_investigation_job(channel_id: int) -> None:
     ticket_investigation_jobs.pop(channel_id, None)
 
 
-def hydrate_ticket_state(channel_id: int) -> None:
+def hydrate_ticket_state(channel_id: int, *, payload: dict[str, Any] | None = None) -> None:
     if _ticket_state_is_loaded(channel_id):
         return
-    payload = _read_json(_TICKET_STATE_DIR / f"{channel_id}.json")
+    if payload is None:
+        payload = _read_json(_TICKET_STATE_DIR / f"{channel_id}.json")
     if payload is None:
         return
     conversation_threads[channel_id] = list(payload.get("history", []))
@@ -318,6 +347,11 @@ def hydrate_ticket_state(channel_id: int) -> None:
             stop_reasons_by_channel[channel_id] = stop_reason
     if payload.get("awaiting_initial_button_press"):
         channels_awaiting_initial_button_press.add(channel_id)
+        prompt = payload.get("initial_ticket_prompt")
+        initial_ticket_prompt_by_channel[channel_id] = prompt if prompt in ("pending", "ready", "reminded") else "ready"
+    message_ids = payload.get("initial_ticket_message_ids")
+    if isinstance(message_ids, list):
+        initial_ticket_message_ids[channel_id] = {value for value in message_ids if type(value) is int}
     intent = payload.get("channel_intent_after_button")
     if intent:
         channel_intent_after_button[channel_id] = intent
@@ -330,6 +364,11 @@ def hydrate_ticket_state(channel_id: int) -> None:
             pending_attachments_by_channel[channel_id] = list(unfinished.get("attachments", []))
             if text:
                 pending_messages[channel_id] = str(text)
+                if intent and (sources := _deserialize_queued_ticket_sources(unfinished.get("sources"))):
+                    pending_ticket_sources[channel_id] = sources
+                    source_ids = {source.message_id for source in sources if source.message_id is not None}
+                    restored_initial_ticket_message_ids[channel_id] = source_ids
+                    initial_ticket_message_ids.setdefault(channel_id, set()).update(source_ids)
                 first_input_id = unfinished.get("first_input_id")
                 if type(first_input_id) is int and first_input_id > 0:
                     deferred_ticket_reply_input_ids[channel_id] = first_input_id
@@ -372,26 +411,49 @@ def hydrate_ticket_state(channel_id: int) -> None:
             history_discord_offsets_by_channel[channel_id] = offsets
 
 
-def hydrate_persisted_team_handoff_states() -> int:
-    hydrated = 0
-    if not _TICKET_STATE_DIR.exists():
-        return hydrated
+def hydrate_persisted_ticket_work() -> tuple[int, list[int]]:
+    handoffs = 0
+    queued_channels = []
     for path in sorted(_TICKET_STATE_DIR.glob("*.json")):
         payload = _read_json(path)
-        if not isinstance(payload, dict) or not isinstance(
-            payload.get("team_handoff_notice"),
-            dict,
-        ):
+        if payload is None or not path.stem.isdecimal():
             continue
-        raw_channel_id = payload.get("channel_id", path.stem)
-        try:
-            channel_id = int(raw_channel_id)
-        except (TypeError, ValueError):
+        handoff = isinstance(payload.get("team_handoff_notice"), dict)
+        unfinished = payload.get("pending_ticket_input")
+        queued = (
+            not handoff and not payload.get("stopped") and not payload.get("awaiting_initial_button_press")
+            and payload.get("channel_intent_after_button")
+            and isinstance(unfinished, dict) and unfinished.get("text") and unfinished.get("sources")
+        )
+        if not (handoff or queued):
             continue
-        hydrate_ticket_state(channel_id)
+        channel_id = int(path.stem)
+        hydrate_ticket_state(channel_id, payload=payload)
         if channel_id in team_handoff_notice_by_channel:
-            hydrated += 1
-    return hydrated
+            handoffs += 1
+        elif queued and pending_ticket_sources.get(channel_id):
+            queued_channels.append(channel_id)
+    return handoffs, queued_channels
+
+
+def _deserialize_queued_ticket_sources(rows: Any) -> list[TicketInputSource]:
+    if not isinstance(rows, list):
+        return []
+    sources = []
+    for row in rows:
+        if not (
+            isinstance(row, dict) and type(row.get("message_id")) is int and row["message_id"] > 0
+            and isinstance(row.get("content"), str) and isinstance(row.get("attachments"), list)
+            and all(isinstance(attachment, dict) for attachment in row["attachments"])
+        ):
+            return []
+        timestamp = row.get("edited_at")
+        edited_at = _parse_datetime(timestamp) if isinstance(timestamp, str) else None
+        sources.append(TicketInputSource(
+            row["message_id"], row["content"], row["attachments"],
+            edited_at=edited_at if edited_at is not None and edited_at.tzinfo is not None else None,
+        ))
+    return sources
 
 
 def _unfinished_ticket_input(channel_id: int) -> dict[str, Any] | None:
@@ -407,6 +469,14 @@ def _unfinished_ticket_input(channel_id: int) -> dict[str, Any] | None:
     payload = {"text": text, "attachments": attachments}
     if text and (first_input_id := deferred_ticket_reply_input_ids.get(channel_id)) is not None:
         payload["first_input_id"] = first_input_id
+    if active is None and channel_id in channel_intent_after_button:
+        sources = pending_ticket_sources.get(channel_id, [])
+        if sources and all(source.message_id is not None and not source.carried_attachment for source in sources):
+            payload["sources"] = [
+                {"message_id": source.message_id, "content": source.content, "attachments": source.attachments,
+                 "edited_at": _format_datetime(source.edited_at)}
+                for source in sources
+            ]
     return payload
 
 
@@ -434,6 +504,10 @@ def persist_ticket_state(channel_id: int) -> bool:
             team_handoff_notice_by_channel.get(channel_id)
         ),
     }
+    if prompt := initial_ticket_prompt_by_channel.get(channel_id):
+        payload["initial_ticket_prompt"] = prompt
+    if message_ids := initial_ticket_message_ids.get(channel_id):
+        payload["initial_ticket_message_ids"] = sorted(message_ids)
     return _write_json(_TICKET_STATE_DIR / f"{channel_id}.json", payload)
 
 
@@ -489,6 +563,9 @@ def clear_ticket_channel_state(
     ticket_owner_user_id_by_channel.pop(channel_id, None)
     team_handoff_notice_by_channel.pop(channel_id, None)
     channels_awaiting_initial_button_press.discard(channel_id)
+    initial_ticket_prompt_by_channel.pop(channel_id, None)
+    initial_ticket_message_ids.pop(channel_id, None)
+    restored_initial_ticket_message_ids.pop(channel_id, None)
     channel_intent_after_button.pop(channel_id, None)
     bug_report_debounce_channels.discard(channel_id)
     if keep_stopped:
@@ -540,18 +617,6 @@ def mark_ticket_channel_stopped(
     stop_reasons_by_channel[channel_id] = reason
     deferred_ticket_reply_input_ids.pop(channel_id, None)
     persist_ticket_state(channel_id)
-
-
-def recover_ticket_channel_from_runtime_stop(channel_id: int) -> bool:
-    if channel_id not in stopped_channels:
-        return False
-    if stop_reasons_by_channel.get(channel_id) != "runtime_error":
-        return False
-    stopped_channels.discard(channel_id)
-    stop_reasons_by_channel.pop(channel_id, None)
-    reset_ticket_codex_session(channel_id)
-    persist_ticket_state(channel_id)
-    return True
 
 
 def remember_ticket_owner_user_id(channel_id: int, user_id: int) -> None:

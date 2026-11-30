@@ -21,7 +21,7 @@ from ysupport.bot.state import (
     clear_ticket_channel_state,
     conversation_threads,
     hydrate_public_conversation,
-    hydrate_persisted_team_handoff_states,
+    hydrate_persisted_ticket_work,
     hydrate_ticket_state,
     last_bot_reply_ts_by_channel,
     last_wallet_by_channel,
@@ -32,7 +32,6 @@ from ysupport.bot.state import (
     persist_ticket_state,
     prune_expired_public_conversations,
     public_conversations,
-    recover_ticket_channel_from_runtime_stop,
     remember_team_handoff_notice,
     reset_ticket_channel_for_terminal_reply,
     stop_reasons_by_channel,
@@ -329,44 +328,6 @@ class TicketStatePersistenceTests(unittest.TestCase):
                 )
             )
 
-    def test_recover_ticket_channel_from_runtime_stop_preserves_context(self) -> None:
-        channel_id = 106
-        with tempfile.TemporaryDirectory() as temp_dir:
-            ticket_dir = Path(temp_dir) / "tickets"
-            public_dir = Path(temp_dir) / "public"
-            with (
-                patch.object(state, "_TICKET_STATE_DIR", ticket_dir),
-                patch.object(state, "_PUBLIC_STATE_DIR", public_dir),
-                patch('ysupport.bot.state.reset_ticket_codex_session'),
-            ):
-                job = TicketInvestigationJob(channel_id=channel_id)
-                job.record_requested_intent("data_deposits_withdrawals_start")
-                job.mark_waiting_for_user()
-                job.remember_wallet("0xabc")
-                ticket_investigation_jobs[channel_id] = job
-                last_wallet_by_channel[channel_id] = "0xabc"
-                ticket_owner_user_id_by_channel[channel_id] = 888
-                stopped_channels.add(channel_id)
-                stop_reasons_by_channel[channel_id] = "runtime_error"
-
-                persisted_before = state._read_json(ticket_dir / f"{channel_id}.json")
-                if persisted_before is None:
-                    persist_ticket_state(channel_id)
-
-                recovered = recover_ticket_channel_from_runtime_stop(channel_id)
-
-                self.assertTrue(recovered)
-                self.assertNotIn(channel_id, stopped_channels)
-                self.assertNotIn(channel_id, stop_reasons_by_channel)
-                self.assertEqual(last_wallet_by_channel[channel_id], "0xabc")
-                self.assertEqual(ticket_owner_user_id_by_channel[channel_id], 888)
-                self.assertIsNotNone(ticket_investigation_jobs[channel_id])
-                payload = state._read_json(ticket_dir / f"{channel_id}.json")
-                self.assertIsNotNone(payload)
-                assert payload is not None
-                self.assertFalse(payload["stopped"])
-                self.assertIsNone(payload["stop_reason"])
-
     def test_team_handoff_notice_persists_and_round_trips(self) -> None:
         channel_id = 107
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -451,9 +412,10 @@ class TicketStatePersistenceTests(unittest.TestCase):
                 team_handoff_notice_by_channel.pop(handoff_channel_id, None)
                 conversation_threads.pop(ordinary_channel_id, None)
 
-                hydrated = hydrate_persisted_team_handoff_states()
+                hydrated, queued = hydrate_persisted_ticket_work()
 
                 self.assertEqual(hydrated, 1)
+                self.assertEqual(queued, [])
                 self.assertIn(handoff_channel_id, team_handoff_notice_by_channel)
                 self.assertNotIn(ordinary_channel_id, conversation_threads)
 

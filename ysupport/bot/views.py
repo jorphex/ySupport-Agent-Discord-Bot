@@ -1,18 +1,17 @@
+import asyncio
 import logging
 
 import discord
 from discord.ui import View, Button, button
 
-from ysupport import config, stats
+from ysupport import config
 from ysupport.bot.bot_behavior import BUSINESS_INQUIRY_REDIRECT_MESSAGE
 from ysupport.integrations.handoff import build_dismissed_handoff_notice, retire_handoff_notice
 from ysupport.bot.state import (
     active_ticket_executor_tasks,
     active_ticket_payloads,
-    apply_initial_button_intent,
     cancel_handoff_delivery,
     cancel_pending_ticket_task,
-    channels_awaiting_initial_button_press,
     conversation_threads,
     has_team_handoff_context,
     hydrate_ticket_state,
@@ -149,9 +148,37 @@ class InitialInquiryView(_TicketOwnerView):
     def __init__(self, *, timeout=None):
         super().__init__(timeout=timeout)
 
-    async def handle_button_click_and_prompt(self, interaction: discord.Interaction, button_custom_id: str, prompt_message: str, intent_category: str):
+    async def handle_button_click_and_prompt(
+        self, interaction: discord.Interaction, prompt_message: str, intent_category: str | None,
+    ) -> None:
         await interaction.response.defer()
+        if not isinstance(channel := interaction.channel, discord.TextChannel):
+            return
+        try:
+            result = await interaction.client.select_initial_ticket_category(channel, interaction.user.id, intent_category)
+        except (discord.HTTPException, asyncio.TimeoutError, OSError):
+            logging.warning("Could not start initial ticket intake in %s.", channel.id, exc_info=True)
+            await interaction.followup.send(
+                "I couldn’t start yet. Try the category again and I’ll use what you already shared.",
+                ephemeral=True,
+            )
+            return
+        if result == "busy":
+            await interaction.followup.send(
+                "A staff request is still running. Try choosing a category again when it finishes.",
+                ephemeral=True,
+            )
+            return
+        if result == "unavailable":
+            return
 
+        try:
+            if result == "prompt":
+                await channel.send(prompt_message, suppress_embeds=True)
+        finally:
+            await self._disable_category_buttons(interaction)
+
+    async def _disable_category_buttons(self, interaction: discord.Interaction) -> None:
         try:
             view_to_disable = View.from_message(interaction.message)
             if view_to_disable:
@@ -161,25 +188,6 @@ class InitialInquiryView(_TicketOwnerView):
                 await interaction.edit_original_response(view=view_to_disable)
         except Exception as e:
             logging.warning(f"Could not disable initial inquiry buttons in {interaction.channel_id} on message {interaction.message.id if interaction.message else 'Unknown'}: {e}")
-
-        apply_initial_button_intent(
-            interaction.channel.id,
-            intent_category,
-            investigation_mode=(
-                "collecting"
-                if intent_category == "investigate_issue"
-                else "waiting_for_user"
-            ),
-            bug_report_debounce=intent_category == "investigate_issue",
-        )
-        stats.record("tickets_opted_in", ticket_id=interaction.channel.id)
-
-        if interaction.channel:
-            await interaction.channel.send(prompt_message, suppress_embeds=True)
-        else:
-            await interaction.followup.send(prompt_message, ephemeral=False, suppress_embeds=True)
-
-        logging.info(f"Button '{button_custom_id}' clicked in {interaction.channel.id}. Intent set to '{intent_category}'. Sent follow-up prompt.")
 
     @button(label="💼 Deposits / Withdrawals", style=discord.ButtonStyle.secondary, custom_id="initial_deposits_withdrawals", row=0)
     async def deposits_withdrawals_button(self, interaction: discord.Interaction, button: Button):
@@ -188,7 +196,7 @@ class InitialInquiryView(_TicketOwnerView):
             "If you are trying to find a vault or check vault info first, send the token, vault name, "
             "or vault address instead."
         )
-        await self.handle_button_click_and_prompt(interaction, button.custom_id, prompt, "data_deposits_withdrawals_start")
+        await self.handle_button_click_and_prompt(interaction, prompt, "data_deposits_withdrawals_start")
 
     @button(label="📖 General Info/How-To", style=discord.ButtonStyle.secondary, custom_id="initial_general_info", row=1)
     async def general_info_button(self, interaction: discord.Interaction, button: Button):
@@ -196,7 +204,7 @@ class InitialInquiryView(_TicketOwnerView):
         if interaction.channel.category and interaction.channel.category.id in config.CATEGORY_CONTEXT_MAP:
             project_ctx_name = config.CATEGORY_CONTEXT_MAP[interaction.channel.category.id].capitalize()
         prompt = f"Great! What specific information or product are you looking for, or what how-to question do you have about {project_ctx_name}?"
-        await self.handle_button_click_and_prompt(interaction, button.custom_id, prompt, "docs_qa")
+        await self.handle_button_click_and_prompt(interaction, prompt, "docs_qa")
 
     @button(label="🔎 Investigate Issue", style=discord.ButtonStyle.secondary, custom_id="initial_bug_report", row=1)
     async def bug_report_button(self, interaction: discord.Interaction, button: Button):
@@ -205,53 +213,16 @@ class InitialInquiryView(_TicketOwnerView):
             "Include the product or vault involved, the exact page or URL if relevant, what you expected to happen, what actually happened, "
             "any error text, any tx hash, and your browser/device or wallet if that matters."
         )
-        await self.handle_button_click_and_prompt(interaction, button.custom_id, prompt, "investigate_issue")
-        logging.info(f"Issue investigation initiated in {interaction.channel.id}. Awaiting issue details.")
+        await self.handle_button_click_and_prompt(interaction, prompt, "investigate_issue")
 
     @button(label="🤝 BD / Partnerships / Listings", style=discord.ButtonStyle.secondary, custom_id="initial_bd_partner", row=2)
     async def bd_partner_button(self, interaction: discord.Interaction, button: Button):
-        await self.handle_button_click(interaction, button.custom_id)
-        if interaction.channel:
-            await interaction.channel.send(BUSINESS_INQUIRY_REDIRECT_MESSAGE, suppress_embeds=True)
-        else:
-            await interaction.followup.send(BUSINESS_INQUIRY_REDIRECT_MESSAGE, ephemeral=False, suppress_embeds=True)
-        mark_ticket_channel_stopped(
-            interaction.channel.id,
-            reason="boundary_stop",
-        )
-        logging.info(f"BD/Partner inquiry redirected in {interaction.channel.id}. Bot stopped.")
+        await self.handle_button_click_and_prompt(interaction, BUSINESS_INQUIRY_REDIRECT_MESSAGE, None)
 
     @button(label="❓ Other/My Issue Isn't Listed", style=discord.ButtonStyle.secondary, custom_id="initial_other_issue", row=2)
     async def other_issue_button(self, interaction: discord.Interaction, button: Button):
-        await self.handle_button_click(interaction, button.custom_id)
         prompt = "Okay, please describe your issue or question in detail below. I'll do my best to assist or find the right help for you."
-        if interaction.channel:
-            await interaction.channel.send(prompt, suppress_embeds=True)
-        else:
-            await interaction.followup.send(prompt, ephemeral=False, suppress_embeds=True)
-        apply_initial_button_intent(
-            interaction.channel.id,
-            "other_free_form",
-            investigation_mode="waiting_for_user",
-            bug_report_debounce=False,
-        )
-        stats.record("tickets_opted_in", ticket_id=interaction.channel.id)
-        logging.info(f"User selected 'Other' in {interaction.channel.id}. Awaiting free-form input.")
-
-    async def handle_button_click(self, interaction: discord.Interaction, button_custom_id: str):
-        if not interaction.response.is_done():
-            await interaction.response.defer()
-        try:
-            view_to_disable = View.from_message(interaction.message)
-            if view_to_disable:
-                for child_button in view_to_disable.children:
-                    if isinstance(child_button, Button):
-                        child_button.disabled = True
-                await interaction.edit_original_response(view=view_to_disable)
-        except Exception as e:
-            logging.warning(f"Could not disable initial inquiry buttons in {interaction.channel_id} on message {interaction.message.id if interaction.message else 'Unknown'}: {e}")
-        channels_awaiting_initial_button_press.discard(interaction.channel.id)
-        logging.info(f"Button '{button_custom_id}' clicked in {interaction.channel.id}. Channel removed from awaiting_initial_button_press.")
+        await self.handle_button_click_and_prompt(interaction, prompt, "other_free_form")
 
 
 class StopBotView(_TicketOwnerView):

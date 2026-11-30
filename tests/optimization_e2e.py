@@ -838,10 +838,13 @@ print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":
         gc.collect()
         assert len(bot._public_turn_locks) == 0
         state.remember_ticket_owner_user_id(802, 42)
+        state.mark_ticket_awaiting_initial_button(802)
         business_channel = _FakeDiscordChannel(802)
+        business_channel.category = SimpleNamespace(id=1)
         interaction = SimpleNamespace(
             channel=business_channel,
             channel_id=802,
+            client=bot,
             user=SimpleNamespace(id=42),
             message=SimpleNamespace(components=[], id=42),
             edit_original_response=AsyncMock(),
@@ -849,11 +852,11 @@ print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":
         )
         view = InitialInquiryView()
         assert await view.interaction_check(interaction)
-        await next(
-            button
-            for button in view.children
-            if button.custom_id == "initial_bd_partner"
-        ).callback(interaction)
+        with (
+            patch.object(config, "CATEGORY_CONTEXT_MAP", {1: "yearn"}),
+            patch("ysupport.bot.views.discord.TextChannel", _FakeDiscordChannel),
+        ):
+            await view.bd_partner_button.callback(interaction)
         assert len(business_channel.sent_messages) == 1
         assert (
             "No proposal is necessary for listing." in business_channel.sent_messages[0]
