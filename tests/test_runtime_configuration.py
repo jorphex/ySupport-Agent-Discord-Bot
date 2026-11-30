@@ -11,8 +11,10 @@ from unittest.mock import patch
 
 
 from ysupport import config
+from ysupport.execution.codex_support_home import prepare_codex_support_home
 from ysupport.execution.status import (
     _build_codex_session_summary,
+    _probe_endpoint_smoke,
     build_ticket_execution_status,
     main as ticket_execution_status_main,
 )
@@ -153,6 +155,73 @@ class ConfigSummaryTests(unittest.TestCase):
 
 
 class TicketExecutionStatusTests(unittest.TestCase):
+    def test_smoke_probe_does_not_modify_the_configured_codex_state(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir) / "home"
+            home.mkdir()
+            managed_config = home / "config.toml"
+            managed_config.write_text("# operator fixture", encoding="utf-8")
+            sessions = Path(temp_dir) / "sessions"
+            with patch.multiple(
+                config,
+                TICKET_EXECUTION_ENDPOINT="codex_support_exec",
+                TICKET_EXECUTION_FALLBACK_ENDPOINT="",
+                TICKET_EXECUTION_CANARY_ENDPOINT="",
+                TICKET_EXECUTION_SHADOW_ENDPOINT="",
+                TICKET_EXECUTION_CODEX_HOME=str(home),
+                TICKET_EXECUTION_CODEX_SESSION_DIR=str(sessions),
+                TICKET_EXECUTION_CODEX_AUTH_LINK_SOURCE=None,
+                TICKET_EXECUTION_CODEX_YSUPPORT_MCP_URL="http://127.0.0.1:8001/mcp",
+                MCP_SERVER_API_KEY="fixture",
+            ):
+                result = _probe_endpoint_smoke()
+                missing_home = Path(temp_dir) / "new" / "home"
+                with patch.object(config, "TICKET_EXECUTION_CODEX_HOME", str(missing_home)):
+                    before_first_boot = _probe_endpoint_smoke()
+            self.assertTrue(result["ok"], result["error"])
+            self.assertTrue(before_first_boot["ok"], before_first_boot["error"])
+            self.assertEqual(managed_config.read_text(encoding="utf-8"), "# operator fixture")
+            self.assertEqual(list(home.iterdir()), [managed_config])
+            self.assertFalse(missing_home.parent.exists())
+            self.assertFalse(sessions.exists())
+
+    def test_smoke_probe_rejects_unusable_configured_codex_state(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            blocked = root / "file"
+            blocked.write_text("# fixture", encoding="utf-8")
+            with patch.multiple(
+                config,
+                TICKET_EXECUTION_ENDPOINT="codex_support_exec",
+                TICKET_EXECUTION_FALLBACK_ENDPOINT="",
+                TICKET_EXECUTION_CANARY_ENDPOINT="",
+                TICKET_EXECUTION_SHADOW_ENDPOINT="",
+                TICKET_EXECUTION_CODEX_HOME=str(root / "home"),
+                TICKET_EXECUTION_CODEX_SESSION_DIR=str(root / "sessions"),
+                TICKET_EXECUTION_CODEX_AUTH_LINK_SOURCE=None,
+                TICKET_EXECUTION_CODEX_YSUPPORT_MCP_URL="http://127.0.0.1:8001/mcp",
+                MCP_SERVER_API_KEY="fixture",
+            ):
+                for setting in ("TICKET_EXECUTION_CODEX_HOME", "TICKET_EXECUTION_CODEX_SESSION_DIR"):
+                    with self.subTest(setting=setting), patch.object(config, setting, str(blocked)):
+                        result = _probe_endpoint_smoke()
+                        self.assertFalse(result["ok"])
+                        self.assertIn("is not a directory", result["error"])
+            self.assertEqual(list(root.iterdir()), [blocked])
+            self.assertEqual(blocked.read_text(encoding="utf-8"), "# fixture")
+
+    def test_preparing_another_users_codex_home_leaves_it_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            with patch("ysupport.execution.codex_support_home.os.geteuid", return_value=home.stat().st_uid + 1):
+                with self.assertRaises(PermissionError):
+                    prepare_codex_support_home(
+                        codex_home=home,
+                        ysupport_mcp_url="",
+                        mcp_server_api_key="",
+                    )
+            self.assertEqual(list(home.iterdir()), [])
+
     def test_missing_session_directory_is_reported_without_creation(self) -> None:
         original_session_dir = config.TICKET_EXECUTION_CODEX_SESSION_DIR
         try:

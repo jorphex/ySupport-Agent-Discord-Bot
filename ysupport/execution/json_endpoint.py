@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timezone
+from functools import partial
 import os
 from pathlib import Path
 from collections.abc import Sequence
@@ -214,22 +215,25 @@ async def prune_codex_support_sessions(
     return await _prune(endpoint)
 
 
-def build_ticket_execution_json_endpoint() -> TicketExecutionJsonEndpoint:
+def build_ticket_execution_json_endpoint(
+    *, probe_root: Path | None = None,
+) -> TicketExecutionJsonEndpoint:
     config.validate_ticket_execution_runtime_config()
-    primary: TicketExecutionJsonEndpoint = _build_single_ticket_execution_json_endpoint(
+    build_endpoint = partial(_build_single_ticket_execution_json_endpoint, probe_root=probe_root)
+    primary: TicketExecutionJsonEndpoint = build_endpoint(
         config.TICKET_EXECUTION_ENDPOINT,
     )
     fallback_mode = config.TICKET_EXECUTION_FALLBACK_ENDPOINT
     if not fallback_mode or fallback_mode == config.TICKET_EXECUTION_ENDPOINT:
         endpoint: TicketExecutionJsonEndpoint = primary
     else:
-        fallback = _build_single_ticket_execution_json_endpoint(
+        fallback = build_endpoint(
             fallback_mode,
         )
         endpoint = FailoverTicketExecutionJsonEndpoint(primary, fallback)
     canary_mode = config.TICKET_EXECUTION_CANARY_ENDPOINT
     if config.ticket_execution_canary_is_active():
-        canary = _build_single_ticket_execution_json_endpoint(
+        canary = build_endpoint(
             canary_mode,
         )
         endpoint = ConditionalTicketExecutionJsonEndpoint(
@@ -240,7 +244,7 @@ def build_ticket_execution_json_endpoint() -> TicketExecutionJsonEndpoint:
         )
     shadow_mode = config.TICKET_EXECUTION_SHADOW_ENDPOINT
     if shadow_mode:
-        shadow = _build_single_ticket_execution_json_endpoint(
+        shadow = build_endpoint(
             shadow_mode,
         )
         return ShadowTicketExecutionJsonEndpoint(
@@ -248,7 +252,7 @@ def build_ticket_execution_json_endpoint() -> TicketExecutionJsonEndpoint:
             shadow,
             primary_mode=config.TICKET_EXECUTION_ENDPOINT,
             shadow_mode=shadow_mode,
-            artifact_dir=(
+            artifact_dir=None if probe_root is not None else (
                 config.TICKET_EXECUTION_SHADOW_ARTIFACT_DIR
                 or config.TICKET_EXECUTION_ARTIFACT_DIR
                 or None
@@ -258,8 +262,9 @@ def build_ticket_execution_json_endpoint() -> TicketExecutionJsonEndpoint:
 
 
 def _build_single_ticket_execution_json_endpoint(
-    mode: str,
+    mode: str, *, probe_root: Path | None = None,
 ) -> TicketExecutionJsonEndpoint:
+    artifact_dir = (config.TICKET_EXECUTION_ARTIFACT_DIR or None) if probe_root is None else None
     if mode == "subprocess":
         command = list(_subprocess_command())
         return SubprocessTicketExecutionJsonEndpoint(
@@ -267,7 +272,7 @@ def _build_single_ticket_execution_json_endpoint(
             allowed_command_prefixes=_allowed_subprocess_prefixes(command),
             cwd=config.TICKET_EXECUTION_SUBPROCESS_CWD,
             env=_subprocess_env(),
-            artifact_dir=config.TICKET_EXECUTION_ARTIFACT_DIR or None,
+            artifact_dir=artifact_dir,
         )
     if mode == "codex_support_exec":
         command = list(_codex_command())
@@ -277,9 +282,9 @@ def _build_single_ticket_execution_json_endpoint(
             model=config.TICKET_EXECUTION_CODEX_MODEL,
             reasoning_effort=config.TICKET_EXECUTION_CODEX_REASONING_EFFORT,
             max_concurrent_turns=config.TICKET_EXECUTION_MAX_CONCURRENT_TURNS,
-            codex_home=config.TICKET_EXECUTION_CODEX_HOME,
+            codex_home=config.TICKET_EXECUTION_CODEX_HOME if probe_root is None else probe_root / "home",
             codex_auth_link_source=config.TICKET_EXECUTION_CODEX_AUTH_LINK_SOURCE,
-            session_dir=config.TICKET_EXECUTION_CODEX_SESSION_DIR,
+            session_dir=config.TICKET_EXECUTION_CODEX_SESSION_DIR if probe_root is None else probe_root / "sessions",
             session_max_age_hours=config.TICKET_EXECUTION_CODEX_SESSION_MAX_AGE_HOURS,
             ysupport_mcp_url=config.TICKET_EXECUTION_CODEX_YSUPPORT_MCP_URL,
             mcp_server_api_key=config.MCP_SERVER_API_KEY,
@@ -290,7 +295,7 @@ def _build_single_ticket_execution_json_endpoint(
             ),
             cwd=config.TICKET_EXECUTION_SUBPROCESS_CWD,
             env=_codex_env(),
-            artifact_dir=config.TICKET_EXECUTION_ARTIFACT_DIR or None,
+            artifact_dir=artifact_dir,
         )
     raise ValueError(f"Unsupported TICKET_EXECUTION_ENDPOINT value: {mode}")
 

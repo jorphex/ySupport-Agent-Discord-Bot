@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import json
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from typing import Iterator
 
 from ysupport import config
@@ -46,8 +47,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--session-dir",
         help=(
-            "Optional isolated Codex session directory for replay continuity. "
-            "Replays are ephemeral by default."
+            "Optional replay session directory. Its codex-home subdirectory holds "
+            "native Codex state. Replays are ephemeral by default."
         ),
     )
     parser.add_argument(
@@ -70,21 +71,25 @@ def temporary_ticket_execution_modes(
     mode: str | None,
     fallback_mode: str | None,
     session_dir: str | None,
+    codex_home: Path,
 ) -> Iterator[None]:
     original_mode = config.TICKET_EXECUTION_ENDPOINT
     original_fallback_mode = config.TICKET_EXECUTION_FALLBACK_ENDPOINT
     original_session_dir = config.TICKET_EXECUTION_CODEX_SESSION_DIR
+    original_codex_home = config.TICKET_EXECUTION_CODEX_HOME
     try:
         if mode is not None:
             config.TICKET_EXECUTION_ENDPOINT = mode
         if fallback_mode is not None:
             config.TICKET_EXECUTION_FALLBACK_ENDPOINT = fallback_mode
         config.TICKET_EXECUTION_CODEX_SESSION_DIR = session_dir
+        config.TICKET_EXECUTION_CODEX_HOME = str(codex_home)
         yield
     finally:
         config.TICKET_EXECUTION_ENDPOINT = original_mode
         config.TICKET_EXECUTION_FALLBACK_ENDPOINT = original_fallback_mode
         config.TICKET_EXECUTION_CODEX_SESSION_DIR = original_session_dir
+        config.TICKET_EXECUTION_CODEX_HOME = original_codex_home
 
 
 async def execute_request_json(
@@ -95,24 +100,40 @@ async def execute_request_json(
     fresh_session: bool = False,
     session_dir: str | None = None,
 ) -> str:
-    _validate_replay_session_dir(session_dir)
+    replay_dir = _validate_replay_session_dir(session_dir)
     if fresh_session:
-        if not session_dir:
+        if replay_dir is None:
             raise ValueError("fresh_session requires an explicit replay session_dir.")
-        _reset_replay_session(request_json, session_dir=session_dir)
-    with temporary_ticket_execution_modes(mode, fallback_mode, session_dir):
-        endpoint = build_ticket_execution_json_endpoint()
+        _reset_replay_session(request_json, session_dir=str(replay_dir))
+    with ExitStack() as stack:
+        if replay_dir is None:
+            scratch = stack.enter_context(TemporaryDirectory(prefix="ysupport-replay-"))
+            codex_home = Path(scratch) / "home"
+        else:
+            codex_home = replay_dir / "codex-home"
+        with temporary_ticket_execution_modes(
+            mode, fallback_mode, str(replay_dir) if replay_dir is not None else None, codex_home,
+        ):
+            endpoint = build_ticket_execution_json_endpoint()
         return await endpoint.execute_json_turn(request_json)
 
 
-def _validate_replay_session_dir(session_dir: str | None) -> None:
-    production_session_dir = config.TICKET_EXECUTION_CODEX_SESSION_DIR
-    if not session_dir or not production_session_dir:
-        return
-    if Path(session_dir).expanduser().resolve() == Path(
-        production_session_dir
-    ).expanduser().resolve():
-        raise ValueError("Replay session_dir must not be the configured live session directory.")
+def _validate_replay_session_dir(session_dir: str | None) -> Path | None:
+    if not session_dir:
+        return None
+    directory = Path(session_dir).expanduser().resolve()
+    codex_home = (directory / "codex-home").resolve()
+    if codex_home == directory or not codex_home.is_relative_to(directory):
+        raise ValueError("Replay codex-home must be contained in the replay session directory.")
+    for label, configured in (
+        ("session directory", config.TICKET_EXECUTION_CODEX_SESSION_DIR),
+        ("Codex home", config.TICKET_EXECUTION_CODEX_HOME),
+    ):
+        if configured:
+            live = Path(configured).expanduser().resolve()
+            if directory.is_relative_to(live) or live.is_relative_to(directory):
+                raise ValueError(f"Replay session_dir must be separate from the configured live {label}.")
+    return directory
 
 
 def _reset_replay_session(request_json: str, *, session_dir: str) -> None:

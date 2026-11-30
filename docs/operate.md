@@ -30,8 +30,10 @@ Run the commands from the repository root.
    journalctl -u ysupport.service -n 50 --no-pager
    ```
 
-Run the status command with the service's runtime settings. Exit status `0`
-means validation and the smoke request passed.
+Run the status command as the service user with its runtime settings. The
+native smoke checks configured Codex state paths without writing to them, then
+checks transport in temporary state without running a model turn. Exit status
+`0` means validation and the smoke request passed.
 
 ```sh
 .venv/bin/python -m ysupport.execution.status --smoke

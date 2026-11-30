@@ -77,6 +77,8 @@ backends and session options, run the CLI help.
 .venv/bin/python -m ysupport.execution.replay_cli --help
 ```
 
-The replay CLI starts with an ephemeral session. Set `--session-dir` to an
-isolated directory if you need continuity across requests. The `subprocess`
-backend requires `TICKET_EXECUTION_SUBPROCESS_COMMAND`.
+Replays use a temporary Codex home by default. Set `--session-dir` to a
+separate directory for continuity. It holds the session records and a
+`codex-home/` subdirectory for native Codex state. Start an older replay
+with `--fresh-session` if it depended on a conversation in the live home.
+The `subprocess` backend requires `TICKET_EXECUTION_SUBPROCESS_COMMAND`.

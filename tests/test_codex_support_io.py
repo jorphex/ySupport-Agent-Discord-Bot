@@ -47,7 +47,7 @@ def _process_is_running(pid: int) -> bool:
     if proc_stat.exists():
         try:
             state = proc_stat.read_text(encoding="utf-8").split()[2]
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             return False
         return state != "Z"
     return True

@@ -60,6 +60,24 @@ def prune_codex_support_caches(codex_home: Path, *, cutoff: datetime) -> int:
     return removed
 
 
+def validate_codex_state_directory(directory: str | Path, *, require_owner: bool = False) -> None:
+    path = Path(directory).resolve()
+    existing = path
+    while True:
+        try:
+            metadata = existing.stat()
+        except FileNotFoundError:
+            existing = existing.parent
+        else:
+            break
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise NotADirectoryError(f"Configured Codex state path is not a directory: {existing}")
+    if require_owner and existing == path and metadata.st_uid != os.geteuid():
+        raise PermissionError(f"Run Codex home preparation as the owner of {path}.")
+    if not os.access(existing, os.W_OK | os.X_OK, effective_ids=True):
+        raise PermissionError(f"Cannot write Codex state under {existing}.")
+
+
 def prepare_codex_support_home(
     *,
     codex_home: str | Path,
@@ -70,6 +88,7 @@ def prepare_codex_support_home(
 ) -> CodexSupportHome:
     home_dir = Path(codex_home)
     home_dir.mkdir(parents=True, exist_ok=True)
+    validate_codex_state_directory(home_dir, require_owner=True)
 
     config_path = home_dir / "config.toml"
     auth_path = home_dir / "auth.json"

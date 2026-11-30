@@ -4,9 +4,11 @@ import json
 from pathlib import Path
 import shutil
 import sys
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from ysupport import config
+from ysupport.execution.codex_support_home import validate_codex_state_directory
 from ysupport.execution.codex_support_sessions import CodexSupportSessionManager
 from ysupport.retrieval.repo_context import get_repo_context_status
 
@@ -164,8 +166,14 @@ def _probe_endpoint_smoke() -> dict[str, Any]:
 
     request = build_smoke_transport_request()
     try:
-        endpoint = build_ticket_execution_json_endpoint()
-        response_json = asyncio.run(endpoint.execute_json_turn(request.to_json()))
+        if "codex_support_exec" in config.ticket_execution_endpoint_modes():
+            if config.TICKET_EXECUTION_CODEX_HOME:
+                validate_codex_state_directory(config.TICKET_EXECUTION_CODEX_HOME, require_owner=True)
+            if config.TICKET_EXECUTION_CODEX_SESSION_DIR:
+                validate_codex_state_directory(config.TICKET_EXECUTION_CODEX_SESSION_DIR)
+        with TemporaryDirectory(prefix="ysupport-execution-smoke-") as directory:
+            endpoint = build_ticket_execution_json_endpoint(probe_root=Path(directory))
+            response_json = asyncio.run(endpoint.execute_json_turn(request.to_json()))
         response = TicketExecutionTransportResult.from_json(response_json)
     except Exception as exc:
         return {
