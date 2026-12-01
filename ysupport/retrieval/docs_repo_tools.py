@@ -83,14 +83,6 @@ def _normalize_match(match: Any, namespace: str) -> Dict[str, Any]:
     }
 
 
-def _get_match_id(match: Any) -> str:
-    if isinstance(match, dict):
-        ns = match.get("namespace", "")
-        mid = match.get("id", "")
-        return f"{ns}:{mid}" if ns else mid
-    return getattr(match, "id", "")
-
-
 def _extract_keywords(text: str) -> List[str]:
     tokens = re.findall(r"[a-z0-9]+", text.lower())
     stop = {
@@ -251,15 +243,14 @@ async def _build_docs_context(
     reranked_matches: List[Dict[str, Any]] = []
     if all_matches:
         try:
-            unique_matches_map: Dict[str, Any] = {}
+            unique_matches_map: Dict[str, Dict[str, Any]] = {}
             for match in all_matches:
-                match_id = _get_match_id(match)
-                if match_id and match_id not in unique_matches_map:
-                    unique_matches_map[match_id] = match
-            unique_matches = list(unique_matches_map.values()) if unique_matches_map else all_matches
+                match_id = f"{match['namespace']}:{match['id']}"
+                unique_matches_map.setdefault(match_id, match)
+            unique_matches = list(unique_matches_map.values())
             docs_to_rerank = []
             for match in unique_matches:
-                metadata = match.get("metadata", {}) if isinstance(match, dict) else getattr(match, "metadata", {}) or {}
+                metadata = match["metadata"]
                 text_chunk = _truncate_rerank_document(metadata.get("text") or "")
                 source_type = metadata.get("source_type", "unknown")
                 docs_to_rerank.append(f"[source_type={source_type}]\n{text_chunk}")
@@ -272,8 +263,7 @@ async def _build_docs_context(
                 top_n=rerank_top_n,
                 return_documents=False
             )
-            unique_matches_list = list(unique_matches)
-            reranked_matches = [unique_matches_list[result.index] for result in rerank_response.data]
+            reranked_matches = [unique_matches[result.index] for result in rerank_response.data]
         except Exception as e:
             logging.error(f"Rerank error: {e}")
             reranked_matches = _top_matches_by_score(

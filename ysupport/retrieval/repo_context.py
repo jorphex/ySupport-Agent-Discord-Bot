@@ -1,11 +1,12 @@
 from __future__ import annotations
+from contextlib import closing
 import json
 import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Literal, Optional
 
 from ysupport import config
 from ysupport.retrieval.repo_context_build import (
@@ -95,9 +96,8 @@ def get_repo_context_status(
         return status
 
     try:
-        with _connect(path) as conn:
-            rows = conn.execute("SELECT key, value FROM build_meta").fetchall()
-            meta = {row["key"]: row["value"] for row in rows}
+        with closing(_connect(path)) as conn:
+            meta = dict(conn.execute("SELECT key, value FROM build_meta"))
     except Exception as exc:
         status["state"] = "error"
         status["reason"] = f"Failed to inspect repo context database: {exc}"
@@ -177,36 +177,95 @@ def _fts_query(query: str) -> str:
     return " OR ".join(f"{token}*" for token in unique_tokens)
 
 
-def _repo_scope(query: str) -> dict[str, Any]:
+def _repo_scope(query: str) -> tuple[bool, list[str]]:
     lowered = query.lower()
     include_legacy = any(term in lowered for term in ["veyfi", "ve yfi", "legacy", "v1", "migrate", "migration"])
     preferred_products = {
-        "styfi": ["styfi"],
-        "vault": ["vaults"],
-        "vaults": ["vaults"],
-        "router": ["router"],
-        "strategy": ["strategy"],
-        "strategies": ["strategy"],
-        "periphery": ["periphery"],
-        "security": ["security"],
+        "styfi": "styfi",
+        "vault": "vaults",
+        "router": "router",
+        "strategy": "strategy",
+        "strategies": "strategy",
+        "periphery": "periphery",
+        "security": "security",
     }
     product_filters = [
         product_tag
-        for keyword, product_tags in preferred_products.items()
+        for keyword, product_tag in preferred_products.items()
         if keyword in lowered
-        for product_tag in product_tags
     ]
-    return {
-        "include_legacy": include_legacy,
-        "product_filters": list(dict.fromkeys(product_filters)),
-    }
+    return include_legacy, list(dict.fromkeys(product_filters))
+
+
+def _repo_search_filters(
+    *,
+    include_legacy: bool,
+    product_filters: list[str],
+    include_shared_support_data: bool,
+) -> list[str]:
+    clauses = []
+    if not include_legacy:
+        clauses.append("artifact.legacy = 0")
+    if product_filters:
+        placeholders = ", ".join("?" for _ in product_filters)
+        products = f"artifact.product_tag IN ({placeholders})"
+        if include_shared_support_data:
+            # Metrics and indexer methodology can support multiple products.
+            products = (
+                f"({products} OR (artifact.authority_tag = 'support_data' "
+                "AND artifact.product_tag IN ('metrics', 'indexing')))"
+            )
+        clauses.append(products)
+    return clauses
+
+
+def _fts_repo_rows(
+    conn: sqlite3.Connection,
+    table: Literal["segments", "facts"],
+    *,
+    fts_query: str,
+    include_legacy: bool,
+    product_filters: list[str],
+    candidate_limit: int,
+) -> list[sqlite3.Row]:
+    fts_table = f"{table}_fts"
+    columns = (
+        "artifact.segment_type, artifact.title, artifact.snippet"
+        if table == "segments"
+        else "artifact.fact_type AS segment_type, artifact.fact_key AS title, artifact.fact_value AS snippet"
+    )
+    filters = [f"{fts_table} MATCH ?", *_repo_search_filters(
+        include_legacy=include_legacy, product_filters=product_filters,
+        include_shared_support_data=True,
+    )]
+    return conn.execute(
+        f"""
+        SELECT artifact.id AS artifact_id, artifact.repo_name, artifact.repo_ref,
+            artifact.path, {columns}, artifact.product_tag, artifact.authority_tag,
+            artifact.legacy, bm25({fts_table}) AS rank_score
+        FROM {fts_table}
+        JOIN {table} AS artifact ON artifact.id = {fts_table}.rowid
+        WHERE {' AND '.join(filters)}
+        ORDER BY rank_score
+        LIMIT ?
+        """,
+        [fts_query, *product_filters, candidate_limit],
+    ).fetchall()
 
 
 def _query_tokens(query: str) -> list[str]:
     return list(dict.fromkeys(re.findall(r"[A-Za-z0-9_]+", query.lower())))
 
 
-def _code_query_hints(query: str) -> dict[str, list[str] | bool]:
+@dataclass(frozen=True)
+class _CodeQueryHints:
+    code_oriented: bool
+    files: list[str]
+    identifiers: list[str]
+    contracts: list[str]
+
+
+def _code_query_hints(query: str) -> _CodeQueryHints:
     file_hints = [match.lower() for match in re.findall(r"\b([A-Za-z0-9_-]+\.(?:vy|sol))\b", query)]
     raw_identifiers = re.findall(r"\b[_A-Za-z][_A-Za-z0-9]*\b", query)
 
@@ -227,31 +286,30 @@ def _code_query_hints(query: str) -> dict[str, list[str] | bool]:
         marker in query.lower()
         for marker in ["_", ".vy", ".sol", "function", "contract", "redeem", "withdraw", "balanceof", "strategy"]
     )
-    return {
-        "code_oriented": code_oriented,
-        "file_hints": list(dict.fromkeys(file_hints)),
-        "identifier_hints": list(dict.fromkeys(identifier_hints)),
-        "contract_hints": list(dict.fromkeys(contract_hints)),
-    }
+    return _CodeQueryHints(
+        code_oriented=code_oriented,
+        files=list(dict.fromkeys(file_hints)),
+        identifiers=list(dict.fromkeys(identifier_hints)),
+        contracts=list(dict.fromkeys(contract_hints)),
+    )
 
 
-def _rerank_repo_rows(rows: list[sqlite3.Row], query: str, *, limit: int) -> list[sqlite3.Row]:
+def _rerank_repo_rows(
+    rows: list[sqlite3.Row], query: str, hints: _CodeQueryHints, *, limit: int,
+) -> list[sqlite3.Row]:
     query_lower = query.lower()
     tokens = _query_tokens(query)
-    hints = _code_query_hints(query)
     symbol_tokens = [token for token in tokens if "_" in token]
     file_tokens = {token for token in tokens if token.endswith(("vy", "sol")) or token.startswith("vault")}
-    identifier_hints = hints["identifier_hints"]
-    contract_hints = hints["contract_hints"]
-    file_hints = hints["file_hints"]
-    code_oriented = bool(hints["code_oriented"])
+    file_hints = [(hint, Path(hint).stem) for hint in hints.files]
+    code_oriented = hints.code_oriented
     ui_terms = {"ui", "frontend", "screen", "dashboard", "display", "button"}
     ui_topics = set(tokens) - ui_terms
     ui_oriented = bool(ui_topics and ui_terms.intersection(tokens)) and not file_hints and not re.search(
         r"\b(contracts?|functions?|interfaces?|abis?|bytecode|protocols?|on[- ]?chain)\b|\b[a-z_]\w*\(",
         query_lower,
     )
-    explicit_source = bool(file_hints or identifier_hints or re.search(
+    explicit_source = bool(file_hints or hints.identifiers or re.search(
         r"\b[\w-]+\.(?:py|[cm]?tsx?|[cm]?jsx?|graphql|gql|ya?ml|toml|txt|rst)\b", query_lower,
     ))
     markdown_names = {"security.md", "readme.md", "specification.md", "tech_spec.md"}
@@ -260,8 +318,11 @@ def _rerank_repo_rows(rows: list[sqlite3.Row], query: str, *, limit: int) -> lis
         path = row["path"].lower()
         title = row["title"].lower()
         snippet = row["snippet"].lower()
+        snippet_start = snippet[:500]
         segment_type = row["segment_type"].lower()
-        path_name = Path(path).name.lower()
+        file_path = Path(path)
+        path_name = file_path.name
+        path_stem = file_path.stem
 
         boost = 0.0
         for token in tokens:
@@ -269,16 +330,16 @@ def _rerank_repo_rows(rows: list[sqlite3.Row], query: str, *, limit: int) -> lis
                 boost += 5.0
             elif token in path:
                 boost += 3.0
-            elif token in snippet[:500]:
+            elif token in snippet_start:
                 boost += 1.0
 
-        for file_hint in file_hints:
+        for file_hint, file_stem in file_hints:
             if path.endswith(file_hint):
                 boost += 15.0
-            elif Path(path).stem.lower() == Path(file_hint).stem.lower():
+            elif path_stem == file_stem:
                 boost += 10.0
 
-        for identifier in identifier_hints:
+        for identifier in hints.identifiers:
             if title.startswith(f"{identifier}("):
                 boost += 18.0
             elif title == identifier:
@@ -286,8 +347,8 @@ def _rerank_repo_rows(rows: list[sqlite3.Row], query: str, *, limit: int) -> lis
             elif identifier in title:
                 boost += 10.0
 
-        for contract_hint in contract_hints:
-            if Path(path).stem.lower() == contract_hint:
+        for contract_hint in hints.contracts:
+            if path_stem == contract_hint:
                 boost += 10.0
             elif contract_hint in path_name:
                 boost += 6.0
@@ -300,7 +361,7 @@ def _rerank_repo_rows(rows: list[sqlite3.Row], query: str, *, limit: int) -> lis
             boost += 6.0
         if code_oriented and segment_type in {"function", "contract", "interface", "library"}:
             boost += 4.0
-        if code_oriented and Path(path).suffix.lower() in {".vy", ".sol"}:
+        if code_oriented and file_path.suffix in {".vy", ".sol"}:
             boost += 3.0
         if code_oriented and path.startswith("contracts/"):
             boost += 2.0
@@ -328,70 +389,36 @@ def _rerank_repo_rows(rows: list[sqlite3.Row], query: str, *, limit: int) -> lis
 def _supplement_repo_rows(
     conn: sqlite3.Connection,
     *,
-    scope: dict[str, Any],
-    hints: dict[str, list[str] | bool],
+    include_legacy: bool,
+    product_filters: list[str],
+    hints: _CodeQueryHints,
     result_limit: int,
 ) -> list[sqlite3.Row]:
-    file_hints = [value for value in hints["file_hints"] if isinstance(value, str)]
-    identifier_hints = [value for value in hints["identifier_hints"] if isinstance(value, str)]
-    contract_hints = [value for value in hints["contract_hints"] if isinstance(value, str)]
-    if not hints["code_oriented"] or (not file_hints and not identifier_hints and not contract_hints):
+    if not hints.code_oriented or not (hints.files or hints.identifiers or hints.contracts):
         return []
 
-    filter_clauses = []
-    params: list[Any] = []
-
-    if not scope["include_legacy"]:
-        filter_clauses.append("segments.legacy = 0")
-    product_filters = scope["product_filters"]
-    if product_filters:
-        placeholders = ", ".join("?" for _ in product_filters)
-        filter_clauses.append(f"segments.product_tag IN ({placeholders})")
-        params.extend(product_filters)
-    filter_clauses.append("(lower(segments.path) LIKE '%.sol' OR lower(segments.path) LIKE '%.vy')")
-
-    match_clauses = []
-    for file_hint in file_hints:
-        stem = Path(file_hint).stem.lower()
-        match_clauses.append("lower(segments.path) LIKE ?")
-        params.append(f"%{file_hint}%")
-        if stem:
-            match_clauses.append("lower(segments.path) LIKE ?")
-            params.append(f"%{stem}%")
-
-    for identifier in identifier_hints:
-        match_clauses.append("lower(segments.title) LIKE ?")
-        params.append(f"%{identifier}%")
-
-    for contract_hint in contract_hints:
-        match_clauses.append("lower(segments.path) LIKE ?")
-        params.append(f"%{contract_hint}%")
-        match_clauses.append("lower(segments.title) LIKE ?")
-        params.append(f"%{contract_hint}%")
-
-    if not match_clauses:
-        return []
+    filter_clauses = _repo_search_filters(
+        include_legacy=include_legacy, product_filters=product_filters,
+        include_shared_support_data=False,
+    )
+    filter_clauses.append("(lower(artifact.path) LIKE '%.sol' OR lower(artifact.path) LIKE '%.vy')")
+    path_terms = dict.fromkeys([*hints.files, *hints.contracts])
+    title_terms = dict.fromkeys([*hints.identifiers, *hints.contracts])
+    match_clauses = ["lower(artifact.path) LIKE ?"] * len(path_terms)
+    match_clauses.extend(["lower(artifact.title) LIKE ?"] * len(title_terms))
 
     candidate_limit = max(result_limit * 12, 80)
-    sql = f"""
-        SELECT
-            segments.id AS artifact_id,
-            segments.repo_name,
-            segments.repo_ref,
-            segments.path,
-            segments.segment_type,
-            segments.title,
-            segments.snippet,
-            segments.product_tag,
-            segments.authority_tag,
-            segments.legacy,
-            0.0 AS rank_score
-        FROM segments
+    return conn.execute(
+        f"""
+        SELECT artifact.id AS artifact_id, artifact.repo_name, artifact.repo_ref,
+            artifact.path, artifact.segment_type, artifact.title, artifact.snippet,
+            artifact.product_tag, artifact.authority_tag, artifact.legacy, 0.0 AS rank_score
+        FROM segments AS artifact
         WHERE {' AND '.join(filter_clauses)} AND ({' OR '.join(match_clauses)})
         LIMIT ?
-    """
-    params.append(candidate_limit)
-    return conn.execute(sql, params).fetchall()
+        """,
+        [*product_filters, *(f"%{term}%" for term in (*path_terms, *title_terms)), candidate_limit],
+    ).fetchall()
 
 
 def search_repo_context(
@@ -408,57 +435,26 @@ def search_repo_context(
     if not fts_query:
         return []
 
-    scope = _repo_scope(query)
-    if include_legacy is not None:
-        scope["include_legacy"] = include_legacy
+    scoped_legacy, product_filters = _repo_scope(query)
+    if include_legacy is None:
+        include_legacy = scoped_legacy
     result_limit = config.REPO_CONTEXT_TOP_K if limit is None else limit
     if not 1 <= result_limit <= MAX_REPO_SEARCH_RESULTS:
         raise ValueError(
             f"Repo search limit must be between 1 and {MAX_REPO_SEARCH_RESULTS}."
         )
-    product_filters = scope["product_filters"]
     hints = _code_query_hints(query)
 
-    filter_clauses = ["segments_fts MATCH ?"]
-    params: list[Any] = [fts_query]
-
-    if not scope["include_legacy"]:
-        filter_clauses.append("segments.legacy = 0")
-    if product_filters:
-        placeholders = ", ".join("?" for _ in product_filters)
-        # Only metrics/indexer methodology bypasses product scope, not all support data.
-        filter_clauses.append(
-            f"(segments.product_tag IN ({placeholders}) OR "
-            "(segments.authority_tag = 'support_data' AND segments.product_tag IN ('metrics', 'indexing')))"
+    artifact_kind = "segment"
+    with closing(_connect(db_path)) as conn:
+        rows = _fts_repo_rows(
+            conn, "segments", fts_query=fts_query, include_legacy=include_legacy,
+            product_filters=product_filters, candidate_limit=result_limit * 6,
         )
-        params.extend(product_filters)
-
-    where_clause = f"WHERE {' AND '.join(filter_clauses)}"
-    candidate_limit = max(result_limit * 6, result_limit)
-    sql = f"""
-        SELECT
-            segments.id AS artifact_id,
-            segments.repo_name,
-            segments.repo_ref,
-            segments.path,
-            segments.segment_type,
-            segments.title,
-            segments.snippet,
-            segments.product_tag,
-            segments.authority_tag,
-            segments.legacy,
-            bm25(segments_fts) AS rank_score
-        FROM segments_fts
-        JOIN segments ON segments.id = segments_fts.rowid
-        {where_clause}
-        ORDER BY rank_score
-        LIMIT ?
-    """
-    params.append(candidate_limit)
-
-    with _connect(db_path) as conn:
-        rows = conn.execute(sql, params).fetchall()
-        supplemental_rows = _supplement_repo_rows(conn, scope=scope, hints=hints, result_limit=result_limit)
+        supplemental_rows = _supplement_repo_rows(
+            conn, include_legacy=include_legacy, product_filters=product_filters,
+            hints=hints, result_limit=result_limit,
+        )
         if supplemental_rows:
             merged_rows: dict[int, sqlite3.Row] = {int(row["artifact_id"]): row for row in rows}
             for row in supplemental_rows:
@@ -466,48 +462,17 @@ def search_repo_context(
             rows = list(merged_rows.values())
 
         if not rows:
-            fact_filter_clauses = ["facts_fts MATCH ?"]
-            fact_params: list[Any] = [fts_query]
-            if not scope["include_legacy"]:
-                fact_filter_clauses.append("facts.legacy = 0")
-            if product_filters:
-                placeholders = ", ".join("?" for _ in product_filters)
-                fact_filter_clauses.append(
-                    f"(facts.product_tag IN ({placeholders}) OR "
-                    "(facts.authority_tag = 'support_data' AND facts.product_tag IN ('metrics', 'indexing')))"
-                )
-                fact_params.extend(product_filters)
-            fact_params.append(result_limit)
+            artifact_kind = "fact"
+            rows = _fts_repo_rows(
+                conn, "facts", fts_query=fts_query, include_legacy=include_legacy,
+                product_filters=product_filters, candidate_limit=result_limit,
+            )
 
-            fact_rows = conn.execute(
-                f"""
-                SELECT
-                    facts.id AS artifact_id,
-                    facts.repo_name,
-                    facts.repo_ref,
-                    facts.path,
-                    facts.fact_type AS segment_type,
-                    facts.fact_key AS title,
-                    facts.fact_value AS snippet,
-                    facts.product_tag,
-                    facts.authority_tag,
-                    facts.legacy,
-                    bm25(facts_fts) AS rank_score
-                FROM facts_fts
-                JOIN facts ON facts.id = facts_fts.rowid
-                WHERE {" AND ".join(fact_filter_clauses)}
-                ORDER BY rank_score
-                LIMIT ?
-                """,
-                fact_params,
-            ).fetchall()
-            rows = fact_rows
-
-    rows = _rerank_repo_rows(rows, query, limit=result_limit)
+    rows = _rerank_repo_rows(rows, query, hints, limit=result_limit)
 
     return [
         RepoSearchResult(
-            artifact_ref=f"segment:{row['artifact_id']}" if "artifact_id" in row.keys() and row["segment_type"] != "metadata" and row["segment_type"] != "address" else f"fact:{row['artifact_id']}",
+            artifact_ref=f"{artifact_kind}:{row['artifact_id']}",
             repo_name=row["repo_name"],
             repo_ref=row["repo_ref"],
             path=row["path"],
@@ -604,7 +569,7 @@ def fetch_repo_artifacts(
         )
 
     artifacts: list[dict[str, Any]] = []
-    with _connect(db_path) as conn:
+    with closing(_connect(db_path)) as conn:
         for artifact_ref in normalized_refs:
             kind, artifact_id = _parse_artifact_ref(artifact_ref)
             if kind == "segment":
