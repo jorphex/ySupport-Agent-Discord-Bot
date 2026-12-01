@@ -16,13 +16,12 @@ from ysupport.bot import state
 from ysupport.bot.discord_support_runtime import (
     _attachment_identity,
     _attachment_payloads_from_message,
-    _build_turn_request,
     _find_team_handoff_notice,
     _message_text_for_turn,
     _refresh_discord_attachment_urls,
-    _render_support_reply,
 )
 from ysupport.bot.views import is_ticket_support_staff
+from ysupport.execution.contracts import TicketTurnRequest
 from ysupport.integrations import handoff
 
 
@@ -374,15 +373,15 @@ class PublicHandoffs:
         history = record.history[-4:] + [{"role": "user", "content":
             f"Original Discord message {record.message_id} currently says: {_message_text_for_turn(source)[:4000]}"}] + newer[-6:]
         async with channel.typing():
-            result = await self.bot.investigation_executor.execute_turn(_build_turn_request(
+            result = await self.bot.investigation_executor.execute_turn(TicketTurnRequest(
                 aggregated_text=record.pending_reply_text,
                 input_list=history + [{"role": "system", "content": instruction},
                     {"role": "user", "content": record.pending_reply_text}],
                 current_history=history, attachments=attachments, run_context=context,
                 investigation_job=state.TicketInvestigationJob(channel_id=record.channel_id),
                 workflow_name=f"Public handoff {record.message_id}",
-                turn_source="internal_team", turn_instruction=instruction, precomputed_boundary=None))
-        return _render_support_reply(result.flow_outcome.raw_final_reply).strip()
+                turn_source="internal_team", turn_instruction=instruction))
+        return handoff.strip_handoff_placeholder(result.flow_outcome.raw_final_reply).strip()
 
     async def _deliver(self, record):
         if not self._owns(record):

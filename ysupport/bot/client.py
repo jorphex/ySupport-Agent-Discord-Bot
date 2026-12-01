@@ -27,24 +27,20 @@ from ysupport.bot.discord_support_runtime import (
     _build_public_run_context,
     _build_staff_summon_history,
     _build_ticket_run_context,
-    _build_turn_request,
     _classify_ticket_message_action,
     _detect_ticket_owner_user_id,
     _dedupe_attachment_payloads,
     _discard_pending_ticket_payload,
     _execute_ticket_turn,
     _handoff_delivery_failure_reply,
-    _is_support_staff_member,
     _message_text_for_turn,
     _normalize_staff_summon_prompt,
     _notify_handoff,
-    _outer_support_boundary_result,
     _public_workflow_name,
     _queue_ticket_source,
     _record_waiting_for_team_followup,
     _refresh_discord_attachment_urls,
     _remember_sent_handoff_notice,
-    _render_support_reply,
     _restore_active_ticket_payload,
     _retire_uncommitted_ticket_payload,
     _run_internal_instruction_turn,
@@ -60,6 +56,7 @@ from ysupport.bot.discord_support_runtime import (
 )
 from ysupport.integrations.handoff import (
     build_user_handoff_reply,
+    strip_handoff_placeholder,
 )
 from ysupport.bot.state import (
     active_ticket_executor_tasks,
@@ -111,6 +108,7 @@ from ysupport.bot.state import (
     team_handoff_notice_by_channel,
     ticket_owner_user_id_by_channel,
 )
+from ysupport.bot.support_boundary import evaluate_support_boundary as _outer_support_boundary_result
 from ysupport.bot.ticket_intake import TicketIntakeState, prepare_ticket_turn_input
 from ysupport.bot.ticket_channel_lifecycle import (
     clear_deleted_ticket_channel,
@@ -124,7 +122,7 @@ from ysupport.execution.json_endpoint import (
     prune_codex_support_sessions,
 )
 from ysupport.execution.codex_support_attachments import attachment_is_image
-from ysupport.execution.contracts import PRIVATE_TICKET_CONTEXT_LIMIT
+from ysupport.execution.contracts import PRIVATE_TICKET_CONTEXT_LIMIT, TicketTurnRequest
 from ysupport.execution.context import (
     build_contextual_hints,
     merge_explicit_evidence,
@@ -136,6 +134,7 @@ from ysupport.execution.executor import (
 )
 from ysupport.bot.views import (
     InitialInquiryView,
+    is_ticket_support_staff,
     StopBotView,
     take_over_ticket_for_staff,
 )
@@ -557,7 +556,7 @@ class TicketBot(discord.Client):
                 next_conversation: PublicConversation | None = None
                 try:
                     worker_result = await self.investigation_executor.execute_turn(
-                        _build_turn_request(
+                        TicketTurnRequest(
                             aggregated_text=original_message_text,
                             input_list=current_history + [
                                 {"role": "user", "content": original_message_text}
@@ -633,7 +632,7 @@ class TicketBot(discord.Client):
                             )
                     else:
                         handoff_sent = False
-                        final_reply = _render_support_reply(raw_reply)
+                        final_reply = strip_handoff_placeholder(raw_reply)
                     await progress_reporter.close()
                     await send_long_message(message.channel, final_reply,
                         reference=discord.MessageReference(message_id=message.reference.message_id,
@@ -1155,7 +1154,7 @@ class TicketBot(discord.Client):
                 message.author.name,
                 ticket_owner_user_id,
                 channel_id in stopped_channels,
-                _is_support_staff_member(message.author),
+                is_ticket_support_staff(message.author),
             )
             return
 
@@ -1215,7 +1214,7 @@ class TicketBot(discord.Client):
             pending_tasks[channel_id] = summon_task
             return
 
-        if ticket_owner_user_id is None and not _is_support_staff_member(message.author):
+        if ticket_owner_user_id is None and not is_ticket_support_staff(message.author):
             ticket_owner_user_id = message.author.id
             remember_ticket_owner_user_id(channel_id, ticket_owner_user_id)
             logging.info(
@@ -1474,7 +1473,7 @@ class TicketBot(discord.Client):
                         worker_result = await _execute_ticket_turn(
                             executor=self.investigation_executor,
                             channel_id=channel_id,
-                            request=_build_turn_request(
+                            request=TicketTurnRequest(
                                 aggregated_text=aggregated_text,
                                 input_list=input_list,
                                 current_history=current_history,
@@ -1571,7 +1570,7 @@ class TicketBot(discord.Client):
                                 else _handoff_delivery_failure_reply(raw_final_reply)
                             )
                         else:
-                            final_reply = _render_support_reply(raw_final_reply)
+                            final_reply = strip_handoff_placeholder(raw_final_reply)
                         if flow_outcome.requires_human_handoff:
                             logging.info(
                                 "Support turn requested a human handoff for channel %s. "

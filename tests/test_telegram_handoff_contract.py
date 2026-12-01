@@ -111,7 +111,6 @@ class TicketFlowTests(TicketFlowTestCase):
                 ),
                 conversation_history=conversation_threads[channel_id]
                 + [{"role": "assistant", "content": "Delivered update."}],
-                input_history=conversation_threads[channel_id],
             )
 
         async def fake_send_long_message(channel, message, **kwargs):

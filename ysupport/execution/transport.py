@@ -9,7 +9,14 @@ try:
 except ModuleNotFoundError:
     TResponseInputItem = dict[str, Any]
 
-from ysupport.bot.state import BotRunContext, InvestigationEvidence, TicketInvestigationJob
+from ysupport.bot.state import (
+    BotRunContext,
+    TicketInvestigationJob,
+    deserialize_investigation_evidence as deserialize_investigation_evidence,
+    deserialize_investigation_job as _decode_investigation_job,
+    serialize_investigation_evidence as serialize_investigation_evidence,
+    serialize_investigation_job as serialize_investigation_job,
+)
 
 if TYPE_CHECKING:
     from ysupport.execution.contracts import TicketAgentFlowOutcome, TicketTurnRequest
@@ -104,56 +111,8 @@ def deserialize_run_context(payload: dict[str, Any]) -> BotRunContext:
     )
 
 
-def serialize_investigation_job(
-    investigation_job: TicketInvestigationJob,
-) -> dict[str, Any]:
-    return {
-        "channel_id": investigation_job.channel_id,
-        "requested_intent": investigation_job.requested_intent,
-        "mode": investigation_job.mode,
-        "current_specialty": investigation_job.current_specialty,
-        "last_specialty": investigation_job.last_specialty,
-        "evidence": serialize_investigation_evidence(investigation_job.evidence),
-    }
-
-
 def deserialize_investigation_job(payload: dict[str, Any]) -> TicketInvestigationJob:
-    return TicketInvestigationJob(
-        channel_id=payload["channel_id"],
-        requested_intent=payload.get("requested_intent"),
-        mode=payload.get("mode", "idle"),
-        current_specialty=payload.get("current_specialty"),
-        last_specialty=payload.get("last_specialty"),
-        evidence=deserialize_investigation_evidence(payload.get("evidence", {})),
-    )
-
-
-def serialize_investigation_evidence(
-    evidence: InvestigationEvidence,
-) -> dict[str, Any]:
-    return {
-        "wallet": evidence.wallet,
-        "chain": evidence.chain,
-        "tx_hashes": list(evidence.tx_hashes),
-        "tx_chains": dict(evidence.tx_chains),
-        "withdrawal_tx_hash": evidence.withdrawal_tx_hash,
-        "withdrawal_target_chain": evidence.withdrawal_target_chain,
-        "withdrawal_target_vault": evidence.withdrawal_target_vault,
-    }
-
-
-def deserialize_investigation_evidence(
-    payload: dict[str, Any],
-) -> InvestigationEvidence:
-    return InvestigationEvidence(
-        wallet=payload.get("wallet"),
-        chain=payload.get("chain"),
-        tx_hashes=list(payload.get("tx_hashes", [])),
-        tx_chains=dict(payload.get("tx_chains", {})),
-        withdrawal_tx_hash=payload.get("withdrawal_tx_hash"),
-        withdrawal_target_chain=payload.get("withdrawal_target_chain"),
-        withdrawal_target_vault=payload.get("withdrawal_target_vault"),
-    )
+    return _decode_investigation_job(payload, channel_id=payload["channel_id"])
 
 
 def serialize_flow_outcome(flow_outcome: TicketAgentFlowOutcome) -> dict[str, Any]:

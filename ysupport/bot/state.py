@@ -855,25 +855,31 @@ def _ensure_state_dirs() -> bool:
     return True
 
 
-def _serialize_investigation_job(job: TicketInvestigationJob | None) -> dict[str, Any] | None:
-    if job is None:
-        return None
+def serialize_investigation_job(investigation_job: TicketInvestigationJob) -> dict[str, Any]:
     return {
-        "channel_id": job.channel_id,
-        "requested_intent": job.requested_intent,
-        "mode": job.mode,
-        "current_specialty": job.current_specialty,
-        "last_specialty": job.last_specialty,
-        "evidence": {
-            "wallet": job.evidence.wallet,
-            "chain": job.evidence.chain,
-            "tx_hashes": list(job.evidence.tx_hashes),
-            "tx_chains": dict(job.evidence.tx_chains),
-            "withdrawal_tx_hash": job.evidence.withdrawal_tx_hash,
-            "withdrawal_target_chain": job.evidence.withdrawal_target_chain,
-            "withdrawal_target_vault": job.evidence.withdrawal_target_vault,
-        },
+        "channel_id": investigation_job.channel_id,
+        "requested_intent": investigation_job.requested_intent,
+        "mode": investigation_job.mode,
+        "current_specialty": investigation_job.current_specialty,
+        "last_specialty": investigation_job.last_specialty,
+        "evidence": serialize_investigation_evidence(investigation_job.evidence),
     }
+
+
+def serialize_investigation_evidence(evidence: InvestigationEvidence) -> dict[str, Any]:
+    return {
+        "wallet": evidence.wallet,
+        "chain": evidence.chain,
+        "tx_hashes": list(evidence.tx_hashes),
+        "tx_chains": dict(evidence.tx_chains),
+        "withdrawal_tx_hash": evidence.withdrawal_tx_hash,
+        "withdrawal_target_chain": evidence.withdrawal_target_chain,
+        "withdrawal_target_vault": evidence.withdrawal_target_vault,
+    }
+
+
+def _serialize_investigation_job(job: TicketInvestigationJob | None) -> dict[str, Any] | None:
+    return serialize_investigation_job(job) if job is not None else None
 
 
 def _serialize_team_handoff_notice(
@@ -899,22 +905,31 @@ def _serialize_team_handoff_notice(
 
 
 def _deserialize_investigation_job(payload: dict[str, Any]) -> TicketInvestigationJob:
-    evidence = payload.get("evidence", {})
+    return deserialize_investigation_job(payload, channel_id=payload.get("channel_id"))
+
+
+def deserialize_investigation_job(
+    payload: dict[str, Any], *, channel_id: int,
+) -> TicketInvestigationJob:
     return TicketInvestigationJob(
-        channel_id=payload.get("channel_id"),
+        channel_id=channel_id,
         requested_intent=payload.get("requested_intent"),
         mode=payload.get("mode", "idle"),
         current_specialty=payload.get("current_specialty"),
         last_specialty=payload.get("last_specialty"),
-        evidence=InvestigationEvidence(
-            wallet=evidence.get("wallet"),
-            chain=evidence.get("chain"),
-            tx_hashes=list(evidence.get("tx_hashes", [])),
-            tx_chains=dict(evidence.get("tx_chains", {})),
-            withdrawal_tx_hash=evidence.get("withdrawal_tx_hash"),
-            withdrawal_target_chain=evidence.get("withdrawal_target_chain"),
-            withdrawal_target_vault=evidence.get("withdrawal_target_vault"),
-        ),
+        evidence=deserialize_investigation_evidence(payload.get("evidence", {})),
+    )
+
+
+def deserialize_investigation_evidence(payload: dict[str, Any]) -> InvestigationEvidence:
+    return InvestigationEvidence(
+        wallet=payload.get("wallet"),
+        chain=payload.get("chain"),
+        tx_hashes=list(payload.get("tx_hashes", [])),
+        tx_chains=dict(payload.get("tx_chains", {})),
+        withdrawal_tx_hash=payload.get("withdrawal_tx_hash"),
+        withdrawal_target_chain=payload.get("withdrawal_target_chain"),
+        withdrawal_target_vault=payload.get("withdrawal_target_vault"),
     )
 
 

@@ -152,7 +152,6 @@ class TicketFlowTests(TicketFlowTestCase):
                 ),
                 conversation_history=conversation_threads[channel_id]
                 + [{"role": "assistant", "content": "Delivered update."}],
-                input_history=conversation_threads[channel_id],
             )
 
         async def fake_send_long_message(channel, message, **kwargs):
@@ -227,7 +226,6 @@ class TicketFlowTests(TicketFlowTestCase):
                         "content": "The transaction is queued.",
                     }
                 ],
-                input_history=previous_history,
             )
 
         try:
@@ -339,7 +337,6 @@ class TicketFlowTests(TicketFlowTestCase):
                         "content": "The transaction is queued.",
                     }
                 ],
-                input_history=previous_history,
             )
 
         async def fake_send_long_message(channel, message, **kwargs) -> None:
@@ -455,7 +452,6 @@ class TicketFlowTests(TicketFlowTestCase):
                 reply="This is resolved.",
                 conversation_history=previous_history
                 + [{"role": "assistant", "content": "This is resolved."}],
-                input_history=previous_history,
             )
 
         async def stop_during_send(channel, message, **kwargs) -> None:
@@ -530,7 +526,6 @@ class TicketFlowTests(TicketFlowTestCase):
                         "content": "The transaction is queued.",
                     }
                 ],
-                input_history=previous_history,
             )
 
         async def followup_during_send(channel, message, **kwargs) -> None:

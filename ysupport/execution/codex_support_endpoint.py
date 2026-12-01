@@ -340,7 +340,7 @@ class CodexSupportTicketExecutionJsonEndpoint:
                 request,
                 endpoint_mode="codex_support_exec",
             ).to_json()
-        conversation_key = _conversation_key_for_request(request)
+        conversation_key = conversation_key_for_request(request)
         started = monotonic()
         timings = {"queue_ms": None, "setup_ms": None, "execution_ms": None}
         outcome = "error"
@@ -732,11 +732,6 @@ def _build_codex_support_execution_bundle(
         response_schema_path=response_schema_path,
         resumed_session_id=resume_session_id,
     )
-
-def _conversation_key_for_request(
-    request: TicketExecutionTransportRequest,
-) -> str | None:
-    return conversation_key_for_request(request)
 
 
 def _build_codex_support_command(

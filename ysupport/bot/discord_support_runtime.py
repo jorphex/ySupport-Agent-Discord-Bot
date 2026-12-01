@@ -43,14 +43,14 @@ from ysupport.bot.state import (
     TicketInvestigationJob,
     TicketInputSource,
 )
-from ysupport.bot.support_boundary import evaluate_support_boundary
 from ysupport.execution.codex_support_attachments import attachment_is_image
 from ysupport.execution.contracts import TicketTurnRequest
 from ysupport.execution.executor import (
+    TicketExecutionResult,
     TicketExecutionHooks,
-    TransportTicketInvestigationExecutor,
+    TicketInvestigationExecutor,
 )
-from ysupport.bot.views import is_ticket_support_staff
+from ysupport.bot.views import is_ticket_support_staff as _is_support_staff_member
 
 
 class _DiscordProgressReporter:
@@ -341,22 +341,6 @@ def _message_text_for_turn(message: discord.Message) -> str:
     return ""
 
 
-async def _outer_support_boundary_result(
-    text: str, *, project_context: str | None = None,
-    initial_button_intent: str | None = None,
-) -> dict[str, Any]:
-    return await evaluate_support_boundary(
-        text, project_context=project_context, initial_button_intent=initial_button_intent,
-    )
-
-
-async def _outer_support_boundary_reply(text: str) -> str | None:
-    output_info = await _outer_support_boundary_result(text)
-    if output_info.get("tripwire_triggered") and output_info.get("message"):
-        return str(output_info["message"])
-    return None
-
-
 def _boundary_reply_from_output(output_info: dict[str, Any]) -> str | None:
     if output_info.get("tripwire_triggered") and output_info.get("message"):
         return str(output_info["message"])
@@ -367,13 +351,7 @@ def _should_stop_for_boundary_output(output_info: dict[str, Any] | None) -> bool
     if not isinstance(output_info, dict):
         return True
     classification = str(output_info.get("classification") or "").strip()
-    if classification == "security_process_boundary":
-        return False
-    return True
-
-
-def _render_support_reply(raw_reply: str) -> str:
-    return strip_handoff_placeholder(raw_reply)
+    return classification != "security_process_boundary"
 
 
 def _waiting_for_team_reply() -> str:
@@ -535,7 +513,7 @@ async def _send_ticket_handoff_notice(
 ) -> TelegramSentMessage | None:
     recent_user_messages = _recent_user_messages_for_handoff(channel_id, summary)
     known_facts = _handoff_known_facts(investigation_job)
-    notice = await _notify_handoff(
+    return await _notify_handoff(
         reason=reason,
         summary=summary,
         channel_id=channel_id,
@@ -548,7 +526,6 @@ async def _send_ticket_handoff_notice(
         verified_evidence=verified_evidence,
         before_send=before_send,
     )
-    return notice
 
 
 def _handoff_delivery_failure_reply(
@@ -572,7 +549,7 @@ def _handoff_delivery_failure_reply(
 
 async def _run_internal_instruction_turn(
     *,
-    executor: TransportTicketInvestigationExecutor,
+    executor: TicketInvestigationExecutor,
     channel: discord.TextChannel,
     channel_id: int,
     run_context: BotRunContext,
@@ -608,7 +585,7 @@ async def _run_internal_instruction_turn(
         worker_result = await _execute_ticket_turn(
             executor=executor,
             channel_id=channel_id,
-            request=_build_turn_request(
+            request=TicketTurnRequest(
                 aggregated_text=prompt_text,
                 input_list=input_list,
                 current_history=current_history,
@@ -618,16 +595,14 @@ async def _run_internal_instruction_turn(
                 run_context=run_context,
                 investigation_job=investigation_job,
                 workflow_name=f"{_ticket_workflow_name(run_context)} [{workflow_suffix}]",
-                precomputed_boundary=None,
             ),
             hooks=TicketExecutionHooks(
                 send_progress_update=progress_reporter.update if progress_reporter else None,
             ),
         )
         return InternalInstructionTurnResult(
-            reply=_render_support_reply(worker_result.flow_outcome.raw_final_reply),
+            reply=strip_handoff_placeholder(worker_result.flow_outcome.raw_final_reply),
             conversation_history=worker_result.flow_outcome.conversation_history,
-            input_history=current_history,
         )
     finally:
         if progress_reporter:
@@ -638,16 +613,15 @@ async def _run_internal_instruction_turn(
 class InternalInstructionTurnResult:
     reply: str
     conversation_history: List[TResponseInputItem]
-    input_history: List[TResponseInputItem]
 
 
 async def _execute_ticket_turn(
     *,
-    executor: TransportTicketInvestigationExecutor,
+    executor: TicketInvestigationExecutor,
     channel_id: int,
     request: TicketTurnRequest,
     hooks: TicketExecutionHooks,
-):
+) -> TicketExecutionResult:
     current_task = asyncio.current_task()
     if current_task is not None:
         active_ticket_executor_tasks[channel_id] = current_task
@@ -656,33 +630,6 @@ async def _execute_ticket_turn(
     finally:
         if active_ticket_executor_tasks.get(channel_id) is current_task:
             active_ticket_executor_tasks.pop(channel_id, None)
-
-
-def _build_turn_request(
-    *,
-    aggregated_text: str,
-    input_list: List[TResponseInputItem],
-    current_history: List[TResponseInputItem],
-    attachments: list[dict[str, Any]],
-    turn_source: str = "user",
-    turn_instruction: str | None = None,
-    run_context: BotRunContext,
-    investigation_job: TicketInvestigationJob,
-    workflow_name: str,
-    precomputed_boundary: dict[str, Any] | None,
-) -> TicketTurnRequest:
-    return TicketTurnRequest(
-        aggregated_text=aggregated_text,
-        input_list=input_list,
-        current_history=current_history,
-        attachments=attachments,
-        turn_source=turn_source,
-        turn_instruction=turn_instruction,
-        run_context=run_context,
-        investigation_job=investigation_job,
-        workflow_name=workflow_name,
-        precomputed_boundary=precomputed_boundary,
-    )
 
 
 def _public_workflow_name(channel_id: int) -> str:
@@ -730,10 +677,6 @@ def _build_ticket_run_context(
         project_context=_project_context_for_category(category_id),
         initial_button_intent=initial_button_intent,
     )
-
-
-def _is_support_staff_member(author: discord.abc.User) -> bool:
-    return is_ticket_support_staff(author)
 
 
 def _has_staff_summon_prefix(text: str) -> bool:

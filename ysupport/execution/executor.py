@@ -10,7 +10,7 @@ from ysupport.execution.transport import (
 )
 
 if TYPE_CHECKING:
-    from ysupport.execution.contracts import TicketTurnRequest
+    from ysupport.execution.contracts import TicketAgentFlowOutcome, TicketTurnRequest
     from ysupport.execution.steering import TicketSteeringInbox
 
 
@@ -26,7 +26,7 @@ class TicketExecutionNonFallbackError(ValueError):
 
 @dataclass
 class TicketExecutionResult:
-    flow_outcome: object
+    flow_outcome: TicketAgentFlowOutcome
     updated_job: TicketInvestigationJob
 
 
