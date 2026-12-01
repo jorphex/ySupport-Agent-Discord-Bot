@@ -22,10 +22,6 @@ def _json_loads_or_default(raw_value: Optional[str], default: Any) -> Any:
     return json.loads(raw_value)
 
 
-def _normalize_chain(chain: str) -> str:
-    return (chain or "").strip().lower()
-
-
 def _parse_block_identifier(value: Optional[Union[str, int]]) -> Optional[Union[str, int]]:
     if value in (None, ""):
         return None
@@ -178,7 +174,7 @@ async def core_read_contracts(
     tx_hash: Optional[str] = None,
 ) -> str:
     """Read up to eight known contract fields at one explicit observation block."""
-    chain_name = _normalize_chain(chain)
+    chain_name = chain_access.normalize_chain(chain)
     web3_instance = ensure_web3_instances().get(chain_name)
     if web3_instance is None:
         raise ValueError("Unsupported batch-read chain.")
@@ -545,7 +541,7 @@ async def core_inspect_onchain(
     block_identifier: Optional[str] = None,
     max_results: int = 10,
 ) -> str:
-    chain_name = _normalize_chain(chain)
+    chain_name = chain_access.normalize_chain(chain)
     web3_instances = ensure_web3_instances()
     if chain_name not in web3_instances:
         return f"Unsupported chain '{chain}'. Supported chains: {', '.join(sorted(web3_instances))}."

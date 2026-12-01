@@ -7,7 +7,7 @@ from typing import Any, Literal
 from web3 import Web3
 
 from ysupport import config
-from ysupport.tools.chain_access import get_web3_instance, inspect_contract_profile
+from ysupport.tools.chain_access import get_web3_instance, inspect_contract_profile, normalize_chain
 from ysupport.tools.kong_vaults import fetch_kong_address_catalog
 
 
@@ -39,10 +39,6 @@ class ResolvedYearnAddressTarget:
     vault_label: str | None = None
     contract_profile_kind: str | None = None
     is_contract: bool | None = None
-
-
-def _normalize_chain(chain: str) -> str:
-    return (chain or "").strip().lower()
 
 
 def _safe_checksum_address(value: str | None) -> str | None:
@@ -86,7 +82,7 @@ def _build_kong_address_index(
 
     for vault in vaults:
         chain_id = vault.get("chainId")
-        chain_name = _normalize_chain(config.ID_TO_CHAIN_NAME.get(chain_id, ""))
+        chain_name = normalize_chain(config.ID_TO_CHAIN_NAME.get(chain_id))
         vault_address = _safe_checksum_address(vault.get("address"))
         vault_label = _describe_vault_entry(vault)
         if vault_address is not None:
@@ -159,13 +155,13 @@ def _select_yearn_address_entry(
 ) -> dict[str, Any] | None:
     if not entries:
         return None
-    normalized_chain = _normalize_chain(chain_hint or "")
+    normalized_chain = normalize_chain(chain_hint)
     candidates = entries
     if normalized_chain:
         filtered = [
             entry
             for entry in entries
-            if _normalize_chain(str(entry.get("chain") or "")) == normalized_chain
+            if normalize_chain(str(entry.get("chain") or "")) == normalized_chain
         ]
         if len(filtered) == 1:
             return filtered[0]
@@ -215,7 +211,7 @@ async def resolve_yearn_address_target(
             is_contract=True,
         )
 
-    normalized_chain = _normalize_chain(chain_hint or "")
+    normalized_chain = normalize_chain(chain_hint)
     web3_instance = get_web3_instance(normalized_chain)
     if web3_instance is None:
         return ResolvedYearnAddressTarget(

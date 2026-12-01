@@ -102,20 +102,16 @@ class InternalRpcHttpProvider(Web3.HTTPProvider):
         return super().make_batch_request(batch_requests)
 
 
-def _normalize_chain(chain: str) -> str:
+def normalize_chain(chain: str | None) -> str:
     return (chain or "").strip().lower()
 
 
 def ensure_web3_instances() -> dict[str, Web3]:
     global _WEB3_BOOTSTRAPPED
-    if _WEB3_BOOTSTRAPPED and WEB3_INSTANCES:
+    if _WEB3_BOOTSTRAPPED:
         return WEB3_INSTANCES
 
-    if not _WEB3_BOOTSTRAPPED and WEB3_INSTANCES:
-        _WEB3_BOOTSTRAPPED = True
-        return WEB3_INSTANCES
-
-    if not _WEB3_BOOTSTRAPPED:
+    if not WEB3_INSTANCES:
         for name, url in config.RPC_URLS.items():
             try:
                 web3_instance = Web3(InternalRpcHttpProvider(
@@ -125,17 +121,12 @@ def ensure_web3_instances() -> dict[str, Web3]:
                 WEB3_INSTANCES[name] = web3_instance
             except Exception as exc:
                 LOGGER.warning("Error initializing Web3 for %s: %s", name, exc)
-        _WEB3_BOOTSTRAPPED = True
-
+    _WEB3_BOOTSTRAPPED = True
     return WEB3_INSTANCES
 
 
-def get_web3_instances() -> dict[str, Web3]:
-    return ensure_web3_instances()
-
-
 def get_web3_instance(chain: str | None) -> Web3 | None:
-    normalized_chain = _normalize_chain(chain or "")
+    normalized_chain = normalize_chain(chain)
     if not normalized_chain:
         return None
     return ensure_web3_instances().get(normalized_chain)
