@@ -1,6 +1,6 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock, PropertyMock, patch
 
 import discord
@@ -9,9 +9,10 @@ from tests.test_ticket_intake import _FakeDiscordChannel
 from tests.ticket_flow_test_support import TicketFlowTestCase
 from ysupport import config
 from ysupport.bot import state
+from ysupport.bot.bot_behavior import BUSINESS_INQUIRY_REDIRECT_MESSAGE
 from ysupport.bot.client import TicketBot
 from ysupport.bot.views import InitialInquiryView
-from ysupport.execution.contracts import TicketAgentFlowOutcome
+from ysupport.execution.contracts import PRIVATE_TICKET_CONTEXT_LIMIT, TicketAgentFlowOutcome
 
 
 class _Channel(_FakeDiscordChannel):
@@ -28,17 +29,19 @@ class _Channel(_FakeDiscordChannel):
         self.hold_history = False
         self.history_failed = False
         self.history_allowed = True
+        self.history_access_revoked = False
 
     async def send(self, content, **kwargs):
         if content.startswith("Welcome"):
             self.welcome_started.set()
             await self.welcome_release.wait()
+            self.history_messages.append(SimpleNamespace(id=99003, author=SimpleNamespace(bot=True, id=98003), content=content))
         await super().send(content, **kwargs)
 
     async def history(self, **kwargs):
         if self.history_failed:
             raise OSError("history unavailable")
-        if not self.history_allowed:
+        if not self.history_allowed or self.history_access_revoked:
             return
         snapshot = [message async for message in super().history(**kwargs)]
         if self.hold_history:
@@ -49,6 +52,62 @@ class _Channel(_FakeDiscordChannel):
 
     def permissions_for(self, member):
         return SimpleNamespace(read_message_history=self.history_allowed)
+
+    def channel_metadata(self, channel_id):
+        last_message_id = max((message.id for message in self.history_messages), default=None)
+        return {"id": str(channel_id), "last_message_id": str(last_message_id) if last_message_id is not None else None}
+
+    async def fetch_message(self, message_id):
+        if self.history_access_revoked:
+            raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Permissions")
+        for message in self.history_messages:
+            if message.id == message_id:
+                return message
+        raise discord.NotFound(
+            SimpleNamespace(status=404, reason="Not Found"), {"code": 10008, "message": "Unknown Message"},
+        )
+
+    def use_paginated_history(self, *, empty_second_page=False, empty_continuations=False):
+        messages = {}
+        page_sizes = []
+
+        async def logs_from(channel_id, limit, *, before=None, after=None):
+            if (
+                self.history_access_revoked
+                or (empty_second_page and len(page_sizes) == 1)
+                or (empty_continuations and (before or after))
+            ):
+                page_sizes.append(0)
+                return []
+            messages.clear()
+            messages.update((message.id, message) for message in self.history_messages)
+            eligible = [
+                message_id for message_id in messages
+                if (before is None or message_id < before) and (after is None or message_id > after)
+            ]
+            page = sorted(eligible, reverse=after is None)[:limit]
+            page_sizes.append(len(page))
+            return [{"id": str(message_id)} for message_id in sorted(page, reverse=True)]
+
+        self._get_channel = AsyncMock(return_value=self)
+        self._state = SimpleNamespace(
+            http=SimpleNamespace(logs_from=logs_from),
+            create_message=lambda *, channel, data: messages[int(data["id"])],
+        )
+        self.history = MethodType(discord.abc.Messageable.history, self)
+        return page_sizes
+
+    def delete_after_first_history_page(self, *message_ids):
+        pages = self.use_paginated_history()
+        logs_from = self._state.http.logs_from
+
+        async def delete_then_read(channel_id, limit, *, before=None, after=None):
+            if len(pages) == 1:
+                self.history_messages[:] = [message for message in self.history_messages if message.id not in message_ids]
+            return await logs_from(channel_id, limit, before=before, after=after)
+
+        self._state.http.logs_from = delete_then_read
+        return pages
 
 
 class TicketCategoryIntakeTests(TicketFlowTestCase):
@@ -61,6 +120,7 @@ class TicketCategoryIntakeTests(TicketFlowTestCase):
         for patcher in (
             patch.object(config, "CATEGORY_CONTEXT_MAP", {self.channel.category.id: "yearn"}),
             patch.object(config, "COOLDOWN_SECONDS", 0),
+            patch("discord.http.HTTPClient.get_channel", new_callable=AsyncMock, side_effect=self.channel.channel_metadata),
             patch("ysupport.bot.client.discord.TextChannel", _Channel),
             patch("ysupport.bot.ticket_channel_lifecycle._detect_ticket_owner_user_id", return_value=self.owner.id),
         ):
@@ -367,6 +427,9 @@ class TicketCategoryIntakeTests(TicketFlowTestCase):
         first.content = "How do I withdraw on Katana?"
         first.edited_at = datetime.now(timezone.utc)
         self.channel.history_messages.remove(screenshot)
+        older = self.message(1019, "Older owner detail outside the saved queue.")
+        self.channel.history_messages.remove(older)
+        self.channel.history_messages.insert(0, older)
         correction = self.message(1022, "It's the USDC vault.")
 
         await self.connect()
@@ -375,6 +438,173 @@ class TicketCategoryIntakeTests(TicketFlowTestCase):
         self.assertNotIn(self.channel.id, state.pending_tasks)
         self.assertEqual([request.aggregated_text for request in self.requests], [f"{first.content}\n{correction.content}"])
         self.assertFalse(self.requests[0].attachments)
+
+    async def test_restart_preserves_queue_until_discord_history_access_returns(self):
+        await self.ready()
+        channel_id = self.channel.id
+        first = self.message(1020, "How do I withdraw?")
+        await self.bot.on_message(first)
+        record = await self.restart_with_queued_request()
+        saved = state._read_json(record)["pending_ticket_input"]
+
+        self.channel.history_access_revoked = True
+        await self.connect()
+        await state.pending_tasks[channel_id]
+        self.assertEqual(state._read_json(record)["pending_ticket_input"], saved)
+        self.assertFalse(self.requests)
+
+        self.channel.history_access_revoked = False
+        await self.connect()
+        await state.pending_tasks[channel_id]
+        self.assertEqual([request.aggregated_text for request in self.requests], [first.content])
+
+    async def test_restart_honors_staff_takeover_on_fresh_scan_after_access_returns(self):
+        await self.ready()
+        channel_id = self.channel.id
+        await self.bot.on_message(self.message(100000, "How do I withdraw?"))
+        await self.restart_with_queued_request()
+        log_bot = SimpleNamespace(id=98004, bot=True)
+        for offset in range(98):
+            self.message(100001 + offset, "Ticket log message", author=log_bot)
+        self.message(200001, "I’ll take it from here.", author=self.staff)
+        # Access has already returned by the time the empty REST response arrives.
+        pages = self.channel.use_paginated_history(empty_second_page=True)
+
+        await self.connect()
+        await state.pending_tasks[channel_id]
+        self.assertEqual(pages, [100, 0, 100, 3])
+        self.assertEqual(state.stop_reasons_by_channel[channel_id], "manual_stop")
+        self.assertFalse(self.requests)
+
+    async def _recover_after_empty_rescan(self, *, staff_takeover=False, history_unavailable=False):
+        await self.ready()
+        original = self.message(100000, "How do I withdraw on Base?")
+        await self.bot.on_message(original)
+        record = await self.restart_with_queued_request()
+        self.channel.history_messages.remove(original)
+        log_bot = SimpleNamespace(id=98004, bot=True)
+        for offset in range(99):
+            self.message(100001 + offset, "Ticket log message", author=log_bot)
+        correction = self.message(200001, "How do I withdraw on Katana?")
+        if staff_takeover:
+            self.message(200002, "I’ll take it from here.", author=self.staff)
+        pages = self.channel.use_paginated_history()
+        logs_from = self.channel._state.http.logs_from
+
+        async def change_history_access(*args, **kwargs):
+            if pages == [100] or (pages and history_unavailable):
+                self.channel.history_access_revoked = True
+            response = await logs_from(*args, **kwargs)
+            if history_unavailable or pages == [100, 0, 0]:
+                self.channel.history_access_revoked = False
+            if staff_takeover and pages == [100, 0, 0]:
+                await self.bot.on_message(self.message(200003, "Here is the vault address."))
+            return response
+
+        with patch.object(self.channel._state.http, "logs_from", new=change_history_access):
+            await self.connect()
+            await state.pending_tasks[self.channel.id]
+        return correction, pages, record
+
+    async def test_empty_rescan_recovers_offline_correction_after_saved_input_was_deleted(self):
+        correction, pages, _ = await self._recover_after_empty_rescan()
+
+        self.assertEqual([request.aggregated_text for request in self.requests], [correction.content])
+        self.assertEqual(pages, [100, 0, 0, 100, 3])
+
+    async def test_empty_rescan_honors_offline_staff_takeover_with_live_followup(self):
+        _, pages, _ = await self._recover_after_empty_rescan(staff_takeover=True)
+
+        self.assertFalse(self.requests)
+        self.assertEqual(state.stop_reasons_by_channel[self.channel.id], "manual_stop")
+        self.assertEqual(pages, [100, 0, 0, 100, 5])
+
+    async def test_empty_scans_preserve_recovery_when_channel_still_reports_messages(self):
+        _, pages, record = await self._recover_after_empty_rescan(history_unavailable=True)
+
+        self.assertIsNotNone(state._read_json(record)["pending_ticket_input"])
+        self.assertFalse(self.requests)
+        self.assertEqual(pages, [100, 0, 0, 0, 0])
+
+    async def test_live_input_after_empty_verification_triggers_another_scan(self):
+        await self.ready()
+        await self.bot.on_message(self.message(1020, "Original question."))
+        await self.restart_with_queued_request()
+        self.channel.history_messages.clear()
+        pages = self.channel.use_paginated_history()
+        logs_from = self.channel._state.http.logs_from
+        correction = "Here is my corrected question."
+
+        async def deliver_after_history_response(*args, **kwargs):
+            response = await logs_from(*args, **kwargs)
+            if pages == [0, 0]:
+                await self.bot.on_message(self.message(1021, correction))
+            return response
+
+        with patch.object(self.channel._state.http, "logs_from", new=deliver_after_history_response):
+            await self.connect()
+            await state.pending_tasks[self.channel.id]
+
+        self.assertEqual([request.aggregated_text for request in self.requests], [correction])
+        self.assertEqual(pages, [0, 0, 1])
+
+    async def _recover_live_input_arriving_after_final_empty_read(self, *, history_unavailable=False):
+        await self.ready()
+        original = self.message(1020, "Original question.")
+        await self.bot.on_message(original)
+        record = await self.restart_with_queued_request()
+        self.channel.history_messages.clear()
+        pages = self.channel.use_paginated_history()
+        logs_from = self.channel._state.http.logs_from
+        correction = "Here is my corrected question."
+
+        async def deliver_after_history_response(*args, **kwargs):
+            self.channel.history_access_revoked = history_unavailable and len(pages) >= 3
+            response = await logs_from(*args, **kwargs)
+            self.channel.history_access_revoked = False
+            if len(pages) == 3:
+                await self.bot.on_message(self.message(1021, correction))
+            if history_unavailable and len(pages) == 6:
+                await self.bot.on_message(self.channel.history_messages[-1])
+            return response
+
+        metadata = {"id": str(self.channel.id), "last_message_id": str(original.id)}
+        with (
+            patch.object(self.channel._state.http, "logs_from", new=deliver_after_history_response),
+            patch.object(self.bot.http, "get_channel", new=AsyncMock(return_value=metadata)),
+        ):
+            await self.connect()
+            await asyncio.wait_for(state.pending_tasks[self.channel.id], 5)
+        return correction, pages, record
+
+    async def test_owner_input_after_final_empty_scan_retries_recovery(self):
+        correction, pages, _ = await self._recover_live_input_arriving_after_final_empty_read()
+
+        self.assertEqual([request.aggregated_text for request in self.requests], [correction])
+        self.assertEqual(pages, [0, 0, 0, 1])
+
+    async def test_duplicate_owner_delivery_during_recovery_retry_does_not_repeat_it(self):
+        correction, pages, record = await self._recover_live_input_arriving_after_final_empty_read(
+            history_unavailable=True,
+        )
+
+        self.assertFalse(self.requests)
+        self.assertNotIn(self.channel.id, state.pending_tasks)
+        self.assertIn(correction, state._read_json(record)["pending_ticket_input"]["text"])
+        self.assertEqual(pages, [0, 0, 0, 0, 0, 0])
+
+    async def test_restart_accepts_empty_history_when_saved_messages_are_deleted(self):
+        await self.ready()
+        channel_id = self.channel.id
+        await self.bot.on_message(self.message(1020, "This question is obsolete."))
+        record = await self.restart_with_queued_request()
+        self.channel.history_messages.clear()
+
+        await self.connect()
+        await state.pending_tasks[channel_id]
+
+        self.assertIsNone(state._read_json(record)["pending_ticket_input"])
+        self.assertFalse(self.requests)
 
     async def test_restart_honors_offline_staff_takeover_with_uncached_roles(self):
         await self.ready()
@@ -396,6 +626,511 @@ class TicketCategoryIntakeTests(TicketFlowTestCase):
         self.assertIn(channel_id, state.stopped_channels)
         self.assertEqual(len(self.channel.sent_messages), 1)
         self.assertFalse(self.requests)
+
+    async def test_restart_honors_staff_takeover_before_legacy_queue_cutoff(self):
+        await self.ready()
+        channel_id = self.channel.id
+        self.message(1019, "I’ll take it from here.", author=self.staff)
+        for offset in range(PRIVATE_TICKET_CONTEXT_LIMIT):
+            self.message(1020 + offset, f"Additional detail {offset + 1}")
+        read_history = self.channel.history
+
+        def read_only_recent_history(**kwargs):
+            return read_history(**{**kwargs, "limit": PRIVATE_TICKET_CONTEXT_LIMIT})
+
+        with patch.object(self.channel, "history", new=read_only_recent_history):
+            await self.restart_with_queued_request()
+
+        await self.connect()
+        await state.pending_tasks[channel_id]
+        self.assertIn(channel_id, state.stopped_channels)
+        self.assertFalse(self.requests)
+        self.assertEqual(len(self.channel.sent_messages), 1)
+
+    async def test_category_click_honors_staff_takeover_before_opt_in(self):
+        await self.ready()
+        await self.bot.on_message(self.message(1020, "How do I withdraw?"))
+        await self.restart()
+
+        class UncachedAuthor(SimpleNamespace):
+            pass
+
+        self.channel.guild.fetch_member = AsyncMock(return_value=self.staff)
+        self.message(1021, "I’ll take a look.", author=UncachedAuthor(id=self.staff.id, bot=False))
+        for offset in range(PRIVATE_TICKET_CONTEXT_LIMIT):
+            self.message(1022 + offset, f"Additional detail {offset + 1}")
+        with patch("ysupport.bot.client.discord.User", UncachedAuthor):
+            await self.connect()
+            interaction = await self.click()
+
+        self.assertIn(self.channel.id, state.stopped_channels)
+        self.channel.guild.fetch_member.assert_awaited_once_with(self.staff.id)
+        self.assertNotIn(self.channel.id, state.pending_tasks)
+        self.assertFalse(self.requests)
+        self.assertEqual(len(self.channel.sent_messages), 1)
+        interaction.edit_original_response.assert_awaited_once()
+
+    async def test_category_click_keeps_the_owner_context_bounded(self):
+        await self.ready()
+        self.message(1019, "Older detail outside the context window.")
+        recent = [
+            self.message(1020 + offset, f"Additional detail {offset + 1}")
+            for offset in range(PRIVATE_TICKET_CONTEXT_LIMIT)
+        ]
+        await self.click()
+        await state.pending_tasks[self.channel.id]
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.requests[0].aggregated_text, "\n".join(message.content for message in recent))
+
+    async def test_failed_business_redirect_can_be_retried(self):
+        await self.ready()
+        channel_id = self.channel.id
+        send = self.channel.send
+        started = asyncio.Event()
+        release = asyncio.Event()
+        nonces = []
+
+        async def send_redirect(content, **kwargs):
+            if content == BUSINESS_INQUIRY_REDIRECT_MESSAGE:
+                nonces.append(kwargs.get("nonce"))
+                if len(nonces) == 1:
+                    started.set()
+                    await release.wait()
+                    raise OSError("fixture: send failed")
+                self.channel.category = None  # The ticket moved while Discord accepted the redirect.
+            return await send(content, **kwargs)
+
+        bot_user = SimpleNamespace(id=98003, bot=True)
+        with (
+            patch.object(self.channel, "send", new=send_redirect),
+            patch.object(TicketBot, "user", new_callable=PropertyMock, return_value=bot_user),
+        ):
+            first = asyncio.create_task(self.click("bd_partner_button"))
+            try:
+                await asyncio.wait_for(started.wait(), 5)
+                competing = await self.click()
+            finally:
+                release.set()
+            failed = await first
+            competing.edit_original_response.assert_not_awaited()
+            failed.followup.send.assert_awaited_once()
+            self.assertTrue(failed.followup.send.await_args.kwargs["ephemeral"])
+            failed.edit_original_response.assert_not_awaited()
+            self.assertIn(channel_id, state.channels_awaiting_initial_button_press)
+            self.assertNotIn(channel_id, state.stopped_channels)
+            self.assertFalse(self.requests)
+
+            retried = await self.click("bd_partner_button")
+            retried.edit_original_response.assert_awaited_once()
+            self.assertEqual(state.stop_reasons_by_channel[channel_id], "boundary_stop")
+            self.assertEqual(self.channel.sent_messages.count(BUSINESS_INQUIRY_REDIRECT_MESSAGE), 1)
+            self.assertIsNotNone(nonces[0])
+            self.assertEqual(nonces, [nonces[0], nonces[0]])
+            await self.restart()
+            state.hydrate_ticket_state(channel_id)
+            self.assertEqual(state.stop_reasons_by_channel[channel_id], "boundary_stop")
+
+    async def test_business_redirect_recovers_after_failed_stop_write(self):
+        await self.ready()
+        channel_id = self.channel.id
+        send = self.channel.send
+        write = state._write_json
+        bot_user = SimpleNamespace(id=98003, bot=True)
+
+        async def send_redirect(content, **kwargs):
+            await send(content, **kwargs)
+            if content == BUSINESS_INQUIRY_REDIRECT_MESSAGE:
+                self.message(1020, content, author=bot_user)
+
+        def fail_stop_write(path, payload):
+            if payload["stop_reason"] == "boundary_stop":
+                return False
+            return write(path, payload)
+
+        with (
+            patch.object(self.channel, "send", new=send_redirect),
+            patch.object(TicketBot, "user", new_callable=PropertyMock, return_value=bot_user),
+        ):
+            with patch.object(state, "_write_json", return_value=False):
+                could_not_start = await self.click("bd_partner_button")
+            could_not_start.followup.send.assert_awaited_once()
+            could_not_start.edit_original_response.assert_not_awaited()
+            self.assertNotIn(BUSINESS_INQUIRY_REDIRECT_MESSAGE, self.channel.sent_messages)
+
+            with patch.object(state, "_write_json", side_effect=fail_stop_write):
+                could_not_stop = await self.click("bd_partner_button")
+            self.assertEqual(self.channel.sent_messages.count(BUSINESS_INQUIRY_REDIRECT_MESSAGE), 1)
+            could_not_stop.followup.send.assert_awaited_once()
+            could_not_stop.edit_original_response.assert_not_awaited()
+            self.assertNotIn(channel_id, state.stopped_channels)
+
+            await self.restart()
+            self.channel.history_allowed = False
+            unavailable = await self.click("bd_partner_button")
+            unavailable.followup.send.assert_awaited_once()
+            unavailable.edit_original_response.assert_not_awaited()
+            self.assertEqual(self.channel.sent_messages.count(BUSINESS_INQUIRY_REDIRECT_MESSAGE), 1)
+
+            self.channel.history_allowed = True
+            self.channel.history_access_revoked = True
+            unavailable = await self.click("bd_partner_button")
+            unavailable.followup.send.assert_awaited_once()
+            unavailable.edit_original_response.assert_not_awaited()
+            self.assertIn(channel_id, state.pending_business_redirects)
+            self.assertEqual(self.channel.sent_messages.count(BUSINESS_INQUIRY_REDIRECT_MESSAGE), 1)
+
+            self.channel.history_access_revoked = False
+            updated = BUSINESS_INQUIRY_REDIRECT_MESSAGE + " Updated instructions."
+            with patch("ysupport.bot.client.BUSINESS_INQUIRY_REDIRECT_MESSAGE", updated):
+                retried = await self.click("bd_partner_button")
+            retried.edit_original_response.assert_awaited_once()
+            self.assertEqual(self.channel.sent_messages.count(BUSINESS_INQUIRY_REDIRECT_MESSAGE), 1)
+            self.assertNotIn(updated, self.channel.sent_messages)
+            self.assertFalse(self.requests)
+            await self.restart()
+            state.hydrate_ticket_state(channel_id)
+            self.assertEqual(state.stop_reasons_by_channel[channel_id], "boundary_stop")
+
+    async def test_redirect_retry_requires_a_complete_scan_to_find_existing_delivery(self):
+        await self.ready()
+        channel_id = self.channel.id
+        redirect = state.PendingBusinessRedirect(BUSINESS_INQUIRY_REDIRECT_MESSAGE)
+        state.save_business_redirect(channel_id, redirect)
+        bot_user = SimpleNamespace(id=98003, bot=True)
+        self.message(100000, redirect.text, author=bot_user)
+        log_bot = SimpleNamespace(id=98004, bot=True)
+        for offset in range(100):
+            self.message(200000 + offset, "Ticket log message", author=log_bot)
+        await self.restart()
+
+        with patch.object(TicketBot, "user", new_callable=PropertyMock, return_value=bot_user):
+            incomplete_pages = self.channel.use_paginated_history(empty_continuations=True)
+            paused = await self.click("bd_partner_button")
+            self.assertEqual(incomplete_pages, [100, 0, 100, 0])
+            self.assertNotIn(redirect.text, self.channel.sent_messages)
+            self.assertEqual(state.pending_business_redirects[channel_id], redirect)
+            paused.followup.send.assert_awaited_once()
+            paused.edit_original_response.assert_not_awaited()
+
+            pages = self.channel.use_paginated_history(empty_second_page=True)
+            recovered = await self.click("bd_partner_button")
+
+        self.assertEqual(pages, [100, 0, 100, 4])
+        self.assertNotIn(redirect.text, self.channel.sent_messages)
+        self.assertEqual(state.stop_reasons_by_channel[channel_id], "boundary_stop")
+        recovered.edit_original_response.assert_awaited_once()
+
+    async def test_full_history_page_with_no_more_messages_allows_category_selection(self):
+        await self.ready()
+        log_bot = SimpleNamespace(id=98004, bot=True)
+        for offset in range(99):
+            self.message(100000 + offset, "Ticket log message", author=log_bot)
+        pages = self.channel.use_paginated_history()
+
+        selection = await self.click("bd_partner_button")
+
+        self.assertEqual(pages, [100, 2])
+        self.assertEqual(self.channel.sent_messages.count(BUSINESS_INQUIRY_REDIRECT_MESSAGE), 1)
+        selection.edit_original_response.assert_awaited_once()
+
+    async def test_category_selection_rescans_history_after_both_overlap_messages_are_deleted(self):
+        await self.ready()
+        log_bot = SimpleNamespace(id=98004, bot=True)
+        for message_id in (98000, 98001):
+            self.message(message_id, "Opening ticket log message", author=log_bot)
+        for offset in range(97):
+            self.message(100000 + offset, "Ticket log message", author=log_bot)
+        pages = self.channel.delete_after_first_history_page(98000, 98001)
+
+        selection = await self.click("bd_partner_button")
+
+        selection.edit_original_response.assert_awaited_once()
+        self.assertEqual(pages, [100, 0, 98])
+        self.assertEqual(self.channel.sent_messages.count(BUSINESS_INQUIRY_REDIRECT_MESSAGE), 1)
+
+    async def test_restart_continues_when_an_unrelated_page_boundary_message_is_deleted(self):
+        await self.ready()
+        channel_id = self.channel.id
+        question = self.message(100000, "How do I withdraw?")
+        await self.bot.on_message(question)
+        await self.restart_with_queued_request()
+        log_bot = SimpleNamespace(id=98004, bot=True)
+        for offset in range(98):
+            self.message(100001 + offset, "Ticket log message", author=log_bot)
+        pages = self.channel.delete_after_first_history_page(self.channel.history_messages[-1].id)
+
+        await self.connect()
+        await state.pending_tasks[channel_id]
+
+        self.assertEqual(pages, [100, 1])
+        self.assertEqual([request.aggregated_text for request in self.requests], [question.content])
+
+    async def test_restart_rescans_history_after_both_overlap_messages_are_deleted(self):
+        await self.ready()
+        channel_id = self.channel.id
+        question = self.message(100000, "How do I withdraw?")
+        await self.bot.on_message(question)
+        await self.restart_with_queued_request()
+        log_bot = SimpleNamespace(id=98004, bot=True)
+        for offset in range(96):
+            self.message(100001 + offset, "Ticket log message", author=log_bot)
+        deleted_detail = self.message(100100, "This extra detail is obsolete.")
+        deleted_log = self.message(100101, "Ticket log message", author=log_bot)
+        pages = self.channel.delete_after_first_history_page(deleted_detail.id, deleted_log.id)
+
+        await self.connect()
+        await state.pending_tasks[channel_id]
+
+        self.assertEqual([request.aggregated_text for request in self.requests], [question.content])
+        self.assertEqual(pages, [100, 0, 98])
+
+    async def test_restart_recovers_a_redirect_recorded_without_its_text(self):
+        await self.ready()
+        channel_id = self.channel.id
+        path = state._TICKET_STATE_DIR / f"{channel_id}.json"
+        payload = state._read_json(path)
+        payload["business_redirect_pending"] = True
+        self.assertTrue(state._write_json(path, payload))
+        bot_user = SimpleNamespace(id=98003, bot=True)
+        original = (
+            "Thank you for your interest!\n\n"
+            "Yearn Finance ($YFI) is permissionlessly listable on exchanges. Yearn does not pay listing fees, "
+            "nor does it provide liquidity for exchange listings. No proposal is necessary for listing.\n\n"
+            "For partnership, marketing, or other business development proposals, go to <#99004>, "
+            "share your proposal in **5 sentences** describing how it benefits both parties.\n\n"
+            "No follow up inquiries or responses necessary."
+        )
+        self.message(1020, original, author=bot_user)
+        await self.restart()
+
+        with (
+            patch.object(TicketBot, "user", new_callable=PropertyMock, return_value=bot_user),
+            patch("ysupport.bot.client.BUSINESS_INQUIRY_REDIRECT_MESSAGE", "Updated redirect."),
+        ):
+            recovered = await self.click()
+
+        recovered.edit_original_response.assert_awaited_once()
+        self.assertEqual(len(self.channel.sent_messages), 1)
+        self.assertEqual(state.stop_reasons_by_channel[channel_id], "boundary_stop")
+        self.assertFalse(self.requests)
+
+    async def test_rejected_business_redirect_releases_other_categories(self):
+        error = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "fixture send rejected")
+        await self._assert_rejected_redirect_releases_other_categories(error)
+
+    async def test_switch_after_rejected_redirect_keeps_concurrent_message(self):
+        await self.ready()
+        question = self.message(1020, "How do I withdraw?")
+        error = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "fixture send rejected")
+        with patch.object(self.channel, "send", side_effect=error):
+            await self.click("bd_partner_button")
+        await self.restart()
+
+        self.channel.hold_history = True
+        bot_user = SimpleNamespace(id=98003, bot=True)
+        with patch.object(TicketBot, "user", new_callable=PropertyMock, return_value=bot_user):
+            selection = asyncio.create_task(self.click())
+            try:
+                await asyncio.wait_for(self.channel.read_started.wait(), 5)
+                detail = self.message(1021, "The transaction is pending.", attachments=[self.screenshot()])
+                await self.bot.on_message(detail)
+            finally:
+                self.channel.read_release.set()
+                switched = await selection
+
+        switched.edit_original_response.assert_awaited_once()
+        await state.pending_tasks[self.channel.id]
+        self.assertEqual([request.aggregated_text for request in self.requests], [f"{question.content}\n{detail.content}"])
+        self.assertEqual([attachment["source_message_id"] for attachment in self.requests[0].attachments], [detail.id])
+
+    async def test_failed_category_switch_keeps_redirect_journal_for_restart(self):
+        await self.ready()
+        channel_id = self.channel.id
+        bot_user = SimpleNamespace(id=98003, bot=True)
+        error = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "fixture retry rejected")
+        write = state._write_json
+
+        def fail_category_write(path, payload):
+            if payload["channel_intent_after_button"] == "docs_qa":
+                return False
+            return write(path, payload)
+
+        with (
+            patch.object(TicketBot, "user", new_callable=PropertyMock, return_value=bot_user),
+            patch.object(self.channel, "send", side_effect=error) as send,
+        ):
+            await self.click("bd_partner_button")
+            attempted = state.pending_business_redirects[channel_id]
+
+            with patch.object(state, "_write_json", side_effect=fail_category_write):
+                failed_selection = await self.click()
+            failed_selection.followup.send.assert_awaited_once()
+            failed_selection.edit_original_response.assert_not_awaited()
+            self.assertEqual(state.pending_business_redirects.get(channel_id), attempted)
+
+            record = await self.restart()
+            self.assertEqual(state._read_json(record).get("business_redirect_text"), attempted.text)
+            # The first POST succeeded before the SDK retry failed. Its message is now visible.
+            self.message(1020, attempted.text, author=bot_user)
+            recovered = await self.click("bd_partner_button")
+
+        recovered.edit_original_response.assert_awaited_once()
+        send.assert_awaited_once()
+        self.assertEqual(state._read_json(record)["stop_reason"], "boundary_stop")
+
+    async def test_http_429_business_redirect_releases_other_categories(self):
+        error = discord.HTTPException(SimpleNamespace(status=429, reason="Too Many Requests"), "fixture rate limit")
+        await self._assert_rejected_redirect_releases_other_categories(error)
+
+    async def test_typed_rate_limited_business_redirect_releases_other_categories(self):
+        await self._assert_rejected_redirect_releases_other_categories(discord.RateLimited(60))
+
+    async def _assert_rejected_redirect_releases_other_categories(self, error: Exception):
+        await self.ready()
+        question = self.message(1020, "How do I withdraw?")
+        with patch.object(self.channel, "send", side_effect=error):
+            failed = await self.click("bd_partner_button")
+        failed.followup.send.assert_awaited_once()
+        failed.edit_original_response.assert_not_awaited()
+        record = await self.restart()
+
+        bot_user = SimpleNamespace(id=98003, bot=True)
+        with patch.object(TicketBot, "user", new_callable=PropertyMock, return_value=bot_user):
+            switched = await self.click()
+            if task := state.pending_tasks.get(self.channel.id):
+                await task
+
+        switched.edit_original_response.assert_awaited_once()
+        self.assertEqual([request.aggregated_text for request in self.requests], [question.content])
+        self.assertEqual(self.requests[0].run_context.initial_button_intent, "docs_qa")
+        self.assertNotIn(BUSINESS_INQUIRY_REDIRECT_MESSAGE, self.channel.sent_messages)
+        self.assertNotIn(self.channel.id, state.pending_business_redirects)
+        self.assertNotIn("business_redirect_pending", state._read_json(record))
+
+    async def test_first_business_redirect_yields_to_offline_staff(self):
+        await self.ready()
+        await self.restart()
+        self.message(1020, "I’ll take it from here.", author=self.staff)
+        await self.connect()
+
+        selection = await self.click("bd_partner_button")
+
+        selection.edit_original_response.assert_awaited_once()
+        self.assertEqual(state.stop_reasons_by_channel[self.channel.id], "manual_stop")
+        self.assertNotIn(BUSINESS_INQUIRY_REDIRECT_MESSAGE, self.channel.sent_messages)
+
+    async def test_pending_business_redirect_yields_to_offline_staff(self):
+        await self.ready()
+        with patch.object(self.channel, "send", side_effect=OSError("fixture: uncertain send")):
+            await self.click("bd_partner_button")
+        await self.restart()
+        self.message(1020, "I’ll take it from here.", author=self.staff)
+        await self.connect()
+
+        bot_user = SimpleNamespace(id=98003, bot=True)
+        with patch.object(TicketBot, "user", new_callable=PropertyMock, return_value=bot_user):
+            selection = await self.click("bd_partner_button")
+
+        selection.edit_original_response.assert_awaited_once()
+        self.assertEqual(state.stop_reasons_by_channel[self.channel.id], "manual_stop")
+        self.assertNotIn(BUSINESS_INQUIRY_REDIRECT_MESSAGE, self.channel.sent_messages)
+
+    async def test_rejected_business_redirect_retries_with_current_destination(self):
+        await self.ready()
+        original = "Please use the marketing channel <#99004>."
+        updated = "Please use the marketing channel <#99005>."
+        error = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "fixture send rejected")
+        with (
+            patch("ysupport.bot.client.BUSINESS_INQUIRY_REDIRECT_MESSAGE", original),
+            patch.object(self.channel, "send", side_effect=error),
+        ):
+            await self.click("bd_partner_button")
+        await self.restart()
+
+        bot_user = SimpleNamespace(id=98003, bot=True)
+        with (
+            patch("ysupport.bot.client.BUSINESS_INQUIRY_REDIRECT_MESSAGE", updated),
+            patch.object(TicketBot, "user", new_callable=PropertyMock, return_value=bot_user),
+        ):
+            retried = await self.click("bd_partner_button")
+
+        retried.edit_original_response.assert_awaited_once()
+        self.assertEqual(state.stop_reasons_by_channel[self.channel.id], "boundary_stop")
+        self.assertEqual(self.channel.sent_messages[-1], updated)
+        self.assertNotIn(original, self.channel.sent_messages)
+
+    async def test_redirect_rejection_preserves_an_earlier_delivery(self):
+        await self.ready()
+        self.message(1020, "How do I withdraw?")
+        bot_user = SimpleNamespace(id=98003, bot=True)
+        send = self.channel.send
+
+        async def send_with_later_rejection(content, **kwargs):
+            # A Discord client retry can fail after an earlier request posted the message.
+            await send(content, **kwargs)
+            self.message(1021, content, author=bot_user)
+            raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "fixture retry rejected")
+
+        with patch.object(self.channel, "send", new=send_with_later_rejection):
+            failed = await self.click("bd_partner_button")
+        failed.edit_original_response.assert_not_awaited()
+        await self.restart()
+
+        with patch.object(TicketBot, "user", new_callable=PropertyMock, return_value=bot_user):
+            recovered = await self.click()
+            if task := state.pending_tasks.get(self.channel.id):
+                await task
+
+        self.assertFalse(self.requests)
+        recovered.edit_original_response.assert_awaited_once()
+        self.assertEqual(state.stop_reasons_by_channel[self.channel.id], "boundary_stop")
+        self.assertEqual(self.channel.sent_messages.count(BUSINESS_INQUIRY_REDIRECT_MESSAGE), 1)
+
+    async def test_nonce_reuse_recovers_earlier_redirect_after_failed_stop_write(self):
+        await self.ready()
+        channel_id = self.channel.id
+        bot_user = SimpleNamespace(id=98003, bot=True)
+        original = "Please use the marketing channel <#99004>."
+        updated = "Please use the marketing channel <#99005>."
+        attempts = []
+        posts = []
+        write = state._write_json
+
+        async def send_with_nonce(content, **kwargs):
+            self.assertEqual(kwargs["nonce"], f"bd:{channel_id}")
+            attempts.append(content)
+            if len(attempts) == 1:
+                # The SDK retry fails after Discord accepted the original POST.
+                posts.append(content)
+                raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "fixture retry rejected")
+            if len(attempts) == 2:
+                # Discord returns the original message when the nonce is reused.
+                return self.message(1020, original, author=bot_user)
+            posts.append(content)  # The nonce window has expired after restart.
+            return self.message(1021, content, author=bot_user)
+
+        def fail_stop_write(path, payload):
+            return False if payload["stop_reason"] == "boundary_stop" else write(path, payload)
+
+        with (
+            patch.object(TicketBot, "user", new_callable=PropertyMock, return_value=bot_user),
+            patch.object(self.channel, "send", new=send_with_nonce),
+        ):
+            with patch("ysupport.bot.client.BUSINESS_INQUIRY_REDIRECT_MESSAGE", original):
+                rejected = await self.click("bd_partner_button")
+            rejected.edit_original_response.assert_not_awaited()
+
+            with patch("ysupport.bot.client.BUSINESS_INQUIRY_REDIRECT_MESSAGE", updated):
+                with patch.object(state, "_write_json", side_effect=fail_stop_write):
+                    interrupted = await self.click("bd_partner_button")
+                interrupted.edit_original_response.assert_not_awaited()
+                record = await self.restart()
+                recovered = await self.click("bd_partner_button")
+
+        recovered.edit_original_response.assert_awaited_once()
+        self.assertEqual(posts, [original])
+        self.assertEqual(attempts, [original, updated])
+        self.assertEqual(state._read_json(record)["stop_reason"], "boundary_stop")
 
     async def test_unsuccessful_claim_keeps_first_queue_available(self):
         await self.ready()

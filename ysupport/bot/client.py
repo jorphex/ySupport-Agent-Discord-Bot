@@ -1,9 +1,13 @@
 import asyncio
+from collections.abc import AsyncIterator
 from contextlib import suppress
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from functools import partial
+from hashlib import sha256
 import importlib
 import logging
+from operator import gt, lt
 import re
 import time
 from datetime import datetime, timezone, timedelta
@@ -19,6 +23,7 @@ from agents import (
 )
 
 from ysupport import config, stats
+from ysupport.bot.bot_behavior import BUSINESS_INQUIRY_REDIRECT_MESSAGE
 from ysupport.bot.discord_support_runtime import (
     _attachment_identity,
     _DiscordProgressReporter,
@@ -62,8 +67,10 @@ from ysupport.bot.state import (
     active_ticket_executor_tasks,
     active_ticket_payloads,
     apply_initial_button_intent,
+    complete_business_redirect,
     uncommitted_ticket_payloads,
     BotRunContext,
+    PendingBusinessRedirect,
     PublicConversation,
     TicketInvestigationJob,
     TicketInputSource,
@@ -86,6 +93,7 @@ from ysupport.bot.state import (
     is_ticket_waiting_for_team,
     last_bot_reply_ts_by_channel,
     mark_ticket_channel_stopped,
+    pending_business_redirects,
     pending_messages,
     pending_attachments_by_channel,
     pending_ticket_sources,
@@ -96,6 +104,7 @@ from ysupport.bot.state import (
     public_conversations,
     remember_ticket_owner_user_id,
     remember_team_handoff_followup,
+    save_business_redirect,
     replace_ticket_history,
     restored_initial_ticket_message_ids,
     retained_handoff_attachments,
@@ -149,6 +158,16 @@ logging.basicConfig(level=logging.INFO,
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
+# Flag-only redirect records predate the saved text. The original wording had one configurable channel mention.
+_LEGACY_BUSINESS_REDIRECT_DIGEST = "8d99bfc321fd74ed563ed8ed646678f9ffb7100383e9c3a1d6eeed34ceaa881b"
+_DISCORD_HISTORY_PAGE_SIZE = 100
+
+
+def _matches_legacy_business_redirect(text: str) -> bool:
+    normalized = re.sub(r"<#\d+>", "<#>", text)
+    return sha256(normalized.encode("utf-8")).hexdigest() == _LEGACY_BUSINESS_REDIRECT_DIGEST
+
+
 @dataclass
 class _TicketDraft:
     task: asyncio.Task | None
@@ -168,6 +187,56 @@ class _InitialTicketRead:
     owner_id: int
     sources: dict[int, TicketInputSource] = field(default_factory=dict)
     revisions: list[tuple[set[int], discord.RawMessageUpdateEvent | None]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _InitialTicketHistory:
+    owner_sources: dict[int, TicketInputSource]
+    messages_read: int
+    staff_took_over: bool
+    redirect_delivered: bool
+
+
+class _EmptyTicketHistoryContinuation(PermissionError):
+    pass
+
+
+async def _iter_initial_ticket_history(
+    channel: discord.TextChannel, *, oldest_first: bool,
+) -> AsyncIterator[discord.Message]:
+    is_after_boundary = gt if oldest_first else lt
+    before = after = None
+    last_message_id = None
+    while True:
+        page = [
+            message async for message in channel.history(
+                oldest_first=oldest_first, limit=_DISCORD_HISTORY_PAGE_SIZE, before=before, after=after,
+            )
+        ]
+        if last_message_id is not None and not page:
+            raise _EmptyTicketHistoryContinuation("Discord returned an empty ticket history continuation.")
+        for message in page:
+            if last_message_id is None or is_after_boundary(message.id, last_message_id):
+                yield message
+        if len(page) < _DISCORD_HISTORY_PAGE_SIZE:
+            return
+        if last_message_id is not None and not is_after_boundary(page[-1].id, last_message_id):
+            raise OSError("Discord ticket history did not advance.")
+        last_message_id = page[-1].id
+        # Include two previously read messages in the next request. The page can
+        # prove access even at the end of history if one of them was deleted.
+        cursor = discord.Object(id=page[-3].id)
+        before, after = (None, cursor) if oldest_first else (cursor, None)
+
+
+async def _verify_ticket_message_deleted(channel: discord.TextChannel, message_id: int) -> None:
+    try:
+        await channel.fetch_message(message_id)
+    except discord.NotFound as exc:
+        if exc.code != 10008:  # Unknown Message
+            raise
+    else:
+        raise OSError("Discord history omitted a saved ticket message.")
 
 
 class TicketBot(discord.Client):
@@ -254,6 +323,62 @@ class TicketBot(discord.Client):
         )
         pending_tasks[channel_id] = asyncio.create_task(self.process_ticket_message(channel_id, run_context))
 
+    async def _read_initial_ticket_history(
+        self, channel: discord.TextChannel, owner_id: int,
+        *, oldest_first: bool = False, owner_context_limit: int | None = None, first_owner_message_id: int = 0,
+        redirect: PendingBusinessRedirect | None = None,
+    ) -> _InitialTicketHistory:
+        bot_user_id = getattr(self.user, "id", None)
+        if redirect is not None and bot_user_id is None:
+            raise PermissionError("Cannot verify the business redirect in Discord.")
+        redirect_texts = {redirect.text, *redirect.earlier_texts} if redirect is not None else set()
+        match_legacy_redirect = None in redirect_texts
+
+        async def scan() -> _InitialTicketHistory:
+            sources: dict[int, TicketInputSource] = {}
+            resolved_members: dict[int, discord.abc.User] = {}
+            redirect_delivered = False
+            position = 0
+            async for message in _iter_initial_ticket_history(channel, oldest_first=oldest_first):
+                position += 1
+                author = message.author
+                if redirect is not None and author.id == bot_user_id:
+                    if not redirect_delivered:
+                        redirect_delivered = (
+                            message.content in redirect_texts
+                            or (match_legacy_redirect and _matches_legacy_business_redirect(message.content))
+                        )
+                    continue
+                if author.bot:
+                    continue
+                if author.id == owner_id:
+                    if message.id >= first_owner_message_id and (
+                        owner_context_limit is None or position <= owner_context_limit
+                    ):
+                        sources[message.id] = _ticket_input_source(message)
+                    continue
+                if isinstance(author, discord.User):
+                    if author.id not in resolved_members:
+                        try:
+                            resolved_members[author.id] = await channel.guild.fetch_member(author.id)
+                        except discord.NotFound:
+                            resolved_members[author.id] = author
+                    author = resolved_members[author.id]
+                if _classify_ticket_message_action(
+                    author=author, content=message.content, ticket_owner_user_id=owner_id, stopped=False,
+                ) == "staff_takeover":
+                    return _InitialTicketHistory(
+                        sources, position, staff_took_over=True, redirect_delivered=redirect_delivered,
+                    )
+            return _InitialTicketHistory(sources, position, staff_took_over=False, redirect_delivered=redirect_delivered)
+
+        try:
+            return await scan()
+        except _EmptyTicketHistoryContinuation:
+            # Deletion can remove both overlap messages. Restart once with
+            # fresh sources and delivery evidence from the channel.
+            return await scan()
+
     async def _reconcile_restored_initial_input(
         self, channel_id: int, run_context: BotRunContext, saved_ids: set[int],
     ) -> bool:
@@ -266,33 +391,36 @@ class TicketBot(discord.Client):
         owner_id = run_context.conversation_owner_id
         if owner_id is None:
             return False
-        current_sources: dict[int, TicketInputSource] = {}
-        resolved_members: dict[int, discord.abc.User] = {}
-        after = discord.Object(id=min(saved_ids) - 1)
-        staff_took_over = False
+        read_history = partial(
+            self._read_initial_ticket_history, channel, owner_id,
+            oldest_first=True, first_owner_message_id=min(saved_ids),
+        )
         read = _InitialTicketRead(owner_id)
         self._initial_ticket_reads[channel_id] = read
         try:
-            async for message in channel.history(after=after, oldest_first=True, limit=None):
-                author = message.author
-                if author.bot:
-                    continue
-                if author.id == owner_id:
-                    current_sources[message.id] = _ticket_input_source(message)
-                    continue
-                if isinstance(author, discord.User):
-                    if author.id not in resolved_members:
-                        try:
-                            resolved_members[author.id] = await channel.guild.fetch_member(author.id)
-                        except discord.NotFound:
-                            resolved_members[author.id] = author
-                    author = resolved_members[author.id]
-                if _classify_ticket_message_action(
-                    author=author, content=message.content, ticket_owner_user_id=owner_id, stopped=False,
-                ) == "staff_takeover":
-                    staff_took_over = True
-                    break
-        except (discord.HTTPException, asyncio.TimeoutError, OSError):
+            history = await read_history()
+            if not history.staff_took_over:
+                for message_id in sorted(saved_ids - history.owner_sources.keys()):
+                    await _verify_ticket_message_deleted(channel, message_id)
+            if not history.messages_read:
+                # The list endpoint can return no messages during access loss.
+                # Read again after the individual lookups confirm access.
+                history = await read_history()
+                if not history.messages_read:
+                    metadata = await self.http.get_channel(channel_id)
+                    has_live_input = any(
+                        source.text and source.message_id not in saved_ids
+                        for source in pending_ticket_sources.get(channel_id, ())
+                    )
+                    # Preserve the distinction between an explicit null ID and
+                    # an omitted field in Discord's channel response.
+                    if metadata.get("last_message_id", ...) is not None or has_live_input:
+                        history = await read_history()
+                        if not history.messages_read:
+                            raise PermissionError("Could not verify empty Discord ticket history.")
+                for message_id in saved_ids:
+                    history.owner_sources.pop(message_id, None)
+        except (discord.HTTPException, discord.RateLimited, asyncio.TimeoutError, OSError):
             logging.warning("Could not reconcile recovered ticket %s with Discord.", channel_id, exc_info=True)
             return False
         finally:
@@ -308,11 +436,12 @@ class TicketBot(discord.Client):
             or not self._can_read_ticket_history(channel)
         ):
             return False
-        if staff_took_over:
+        if history.staff_took_over:
             pending_tasks.pop(channel_id, None)
             await take_over_ticket_for_staff(channel_id)
             return False
 
+        current_sources = history.owner_sources
         queued_sources = {
             source.message_id: source for source in pending_ticket_sources.get(channel_id, [])
             if source.message_id is not None
@@ -387,36 +516,43 @@ class TicketBot(discord.Client):
 
     async def select_initial_ticket_category(
         self, channel: discord.TextChannel, owner_id: int, intent: str | None,
-    ) -> Literal["queued", "prompt", "busy", "unavailable"]:
+    ) -> Literal["queued", "prompt", "closed", "busy", "unavailable", "redirect_pending"]:
         channel_id = channel.id
         if blocked := self._initial_ticket_category_blocker(channel, owner_id):
             return blocked
         if channel_id in self._initial_ticket_reads:
             return "unavailable"
-        if intent is None:
-            channels_awaiting_initial_button_press.discard(channel_id)
-            initial_ticket_prompt_by_channel.pop(channel_id, None)
-            mark_ticket_channel_stopped(channel_id, reason="boundary_stop")
-            logging.info("Redirected business inquiry in ticket %s.", channel_id)
-            return "prompt"
 
         read = _InitialTicketRead(owner_id)
         self._initial_ticket_reads[channel_id] = read
         try:
             if not self._can_read_ticket_history(channel):
                 raise PermissionError("Missing Discord ticket history access.")
-            history = {
-                message.id: _ticket_input_source(message)
-                async for message in channel.history(limit=PRIVATE_TICKET_CONTEXT_LIMIT)
-                if message.author.id == owner_id and not message.author.bot
-            }
+            redirect = pending_business_redirects.get(channel_id)
+            history = await self._read_initial_ticket_history(
+                channel, owner_id,
+                owner_context_limit=0 if intent is None else PRIVATE_TICKET_CONTEXT_LIMIT,
+                redirect=redirect,
+            )
+            if not history.messages_read:
+                # A button interaction comes from a message in this channel.
+                raise PermissionError("Discord returned empty history for category intake.")
+            if history.redirect_delivered and not history.staff_took_over:
+                return self._finish_business_redirect(channel_id, owner_id)
             if blocked := self._initial_ticket_category_blocker(channel, owner_id):
                 return blocked
             if not self._can_read_ticket_history(channel):
                 raise PermissionError("Discord ticket history access changed during category intake.")
+            if history.staff_took_over:
+                stopped_durably = await take_over_ticket_for_staff(channel_id)
+                return "closed" if stopped_durably else "unavailable"
+            if intent is None:
+                return await self._send_business_redirect(channel, owner_id, redirect)
+            if redirect is not None and not redirect.rejected:
+                return "redirect_pending"
             # Gateway arrivals can overlap the read. The Discord history response
             # supplies the latest copy for IDs it contains.
-            sources = {**read.sources, **history}
+            sources = {**read.sources, **history.owner_sources}
             self._apply_initial_ticket_revisions(read, sources)
             batch = [sources[message_id] for message_id in sorted(sources) if sources[message_id].text]
             initial_ticket_message_ids[channel_id] = set(sources)
@@ -439,6 +575,42 @@ class TicketBot(discord.Client):
             return "queued" if batch else "prompt"
         finally:
             self._initial_ticket_reads.pop(channel_id, None)
+
+    async def _send_business_redirect(
+        self, channel: discord.TextChannel, owner_id: int, redirect: PendingBusinessRedirect | None,
+    ) -> Literal["closed", "unavailable"]:
+        channel_id = channel.id
+        if redirect is None or redirect.rejected or redirect.text is None:
+            text = BUSINESS_INQUIRY_REDIRECT_MESSAGE
+            # Discord can return a message from an earlier attempt with the same nonce.
+            previous_texts = (*redirect.earlier_texts, redirect.text) if redirect is not None else ()
+            earlier_texts = tuple(dict.fromkeys(value for value in previous_texts if value != text))
+            redirect = PendingBusinessRedirect(text, earlier_texts=earlier_texts)
+            save_business_redirect(channel_id, redirect)
+        try:
+            await channel.send(redirect.text, nonce=f"bd:{channel_id}", suppress_embeds=True)
+        except (discord.HTTPException, discord.RateLimited) as exc:
+            # The HTTP client can retry internally. A rejected final request still needs a history check.
+            if channel_id in pending_business_redirects and (
+                isinstance(exc, discord.RateLimited) or exc.status in {400, 401, 403, 404, 429}
+            ):
+                save_business_redirect(channel_id, replace(redirect, rejected=True))
+            raise
+        return self._finish_business_redirect(channel_id, owner_id)
+
+    def _finish_business_redirect(
+        self, channel_id: int, owner_id: int,
+    ) -> Literal["closed", "unavailable"]:
+        # A category move during delivery leaves the same ticket and owner.
+        if not (
+            channel_id in channels_awaiting_initial_button_press
+            and channel_id not in stopped_channels
+            and ticket_owner_user_id_by_channel.get(channel_id) == owner_id
+        ):
+            return "unavailable"
+        complete_business_redirect(channel_id)
+        logging.info("Redirected business inquiry in ticket %s.", channel_id)
+        return "closed"
 
     def _initial_ticket_category_blocker(
         self, channel: discord.TextChannel, owner_id: int,
@@ -736,10 +908,22 @@ class TicketBot(discord.Client):
             return None, [], []
         current_task = asyncio.current_task()
         if saved_ids := restored_initial_ticket_message_ids.get(channel_id):
-            if not await self._reconcile_restored_initial_input(channel_id, run_context, saved_ids):
-                if pending_tasks.get(channel_id) is current_task:
+            def queued_input_ids() -> set[int]:
+                return {
+                    source.message_id for source in pending_ticket_sources.get(channel_id, ())
+                    if source.message_id is not None and source.text
+                }
+
+            attempted_ids = saved_ids | queued_input_ids()
+            while not await self._reconcile_restored_initial_input(channel_id, run_context, saved_ids):
+                if pending_tasks.get(channel_id) is not current_task:
+                    return None, [], []
+                new_ids = queued_input_ids() - attempted_ids
+                if not new_ids:
                     pending_tasks.pop(channel_id, None)
-                return None, [], []
+                    return None, [], []
+                # Gateway messages queued under this task also trigger recovery.
+                attempted_ids.update(new_ids)
         if pending_messages.get(channel_id) and (intent := channel_intent_after_button.get(channel_id)):
             # A saved first turn is recoverable until processing can produce output.
             category_id = self._ticket_category_id(channel_id)
@@ -1229,6 +1413,8 @@ class TicketBot(discord.Client):
             if read is not None:
                 if message.author.id == read.owner_id:
                     read.sources[message.id] = _ticket_input_source(message)
+                return
+            if channel_id in pending_business_redirects:
                 return
             prompt = initial_ticket_prompt_by_channel.get(channel_id, "ready")
             if prompt == "pending":

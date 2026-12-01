@@ -174,6 +174,13 @@ class TicketInputSource:
         return self.content or ("(attachment only)" if self.message_id is not None and self.attachments else "")
 
 
+@dataclass(frozen=True)
+class PendingBusinessRedirect:
+    text: str | None
+    rejected: bool = False
+    earlier_texts: tuple[str | None, ...] = ()
+
+
 # Globals
 stopped_channels: set[int] = set()
 stop_reasons_by_channel: Dict[int, TicketStopReason] = {}
@@ -196,6 +203,7 @@ uncommitted_ticket_payloads: Dict[
     tuple[asyncio.Task, str, List[Dict[str, Any]]],
 ] = {}
 channels_awaiting_initial_button_press: set[int] = set()
+pending_business_redirects: dict[int, PendingBusinessRedirect] = {}
 initial_ticket_prompt_by_channel: dict[int, Literal["pending", "ready", "reminded"]] = {}
 initial_ticket_message_ids: dict[int, set[int]] = {}
 restored_initial_ticket_message_ids: dict[int, set[int]] = {}
@@ -258,6 +266,36 @@ def mark_ticket_awaiting_initial_button(channel_id: int) -> None:
     persist_ticket_state(channel_id)
 
 
+def save_business_redirect(channel_id: int, redirect: PendingBusinessRedirect) -> None:
+    previous = pending_business_redirects.get(channel_id)
+    pending_business_redirects[channel_id] = redirect
+    if persist_ticket_state(channel_id):
+        return
+    if previous is not None:
+        pending_business_redirects[channel_id] = previous
+    else:
+        pending_business_redirects.pop(channel_id)
+    raise OSError("Could not save the pending business redirect.")
+
+
+def complete_business_redirect(channel_id: int) -> None:
+    prompt = initial_ticket_prompt_by_channel.pop(channel_id, None)
+    first_input_id = deferred_ticket_reply_input_ids.get(channel_id)
+    channels_awaiting_initial_button_press.discard(channel_id)
+    redirect = pending_business_redirects.pop(channel_id)
+    if mark_ticket_channel_stopped(channel_id, reason="boundary_stop"):
+        return
+    stopped_channels.discard(channel_id)
+    stop_reasons_by_channel.pop(channel_id, None)
+    channels_awaiting_initial_button_press.add(channel_id)
+    pending_business_redirects[channel_id] = redirect
+    if prompt is not None:
+        initial_ticket_prompt_by_channel[channel_id] = prompt
+    if first_input_id is not None:
+        deferred_ticket_reply_input_ids[channel_id] = first_input_id
+    raise OSError("Could not save the completed business redirect.")
+
+
 def apply_initial_button_intent(
     channel_id: int,
     intent_category: str,
@@ -282,9 +320,12 @@ def apply_initial_button_intent(
         bug_report_debounce_channels.add(channel_id)
     else:
         bug_report_debounce_channels.discard(channel_id)
+    redirect = pending_business_redirects.pop(channel_id, None)
     if persist_ticket_state(channel_id):
         return job
     channels_awaiting_initial_button_press.add(channel_id)
+    if redirect is not None:
+        pending_business_redirects[channel_id] = redirect
     if prompt is not None:
         initial_ticket_prompt_by_channel[channel_id] = prompt
     channel_intent_after_button.pop(channel_id, None)
@@ -347,6 +388,16 @@ def hydrate_ticket_state(channel_id: int, *, payload: dict[str, Any] | None = No
             stop_reasons_by_channel[channel_id] = stop_reason
     if payload.get("awaiting_initial_button_press"):
         channels_awaiting_initial_button_press.add(channel_id)
+        if channel_id not in stopped_channels and payload.get("business_redirect_pending") is True:
+            text = payload.get("business_redirect_text")
+            earlier_texts = payload.get("business_redirect_earlier_texts")
+            pending_business_redirects[channel_id] = PendingBusinessRedirect(
+                text=text if isinstance(text, str) and text else None,
+                rejected=payload.get("business_redirect_rejected") is True,
+                earlier_texts=tuple(
+                    value for value in earlier_texts if value is None or (isinstance(value, str) and value)
+                ) if isinstance(earlier_texts, list) else (),
+            )
         prompt = payload.get("initial_ticket_prompt")
         initial_ticket_prompt_by_channel[channel_id] = prompt if prompt in ("pending", "ready", "reminded") else "ready"
     message_ids = payload.get("initial_ticket_message_ids")
@@ -506,6 +557,15 @@ def persist_ticket_state(channel_id: int) -> bool:
     }
     if prompt := initial_ticket_prompt_by_channel.get(channel_id):
         payload["initial_ticket_prompt"] = prompt
+    redirect = pending_business_redirects.get(channel_id)
+    if redirect is not None and channel_id not in stopped_channels:
+        payload["business_redirect_pending"] = True
+        if redirect.text is not None:
+            payload["business_redirect_text"] = redirect.text
+        if redirect.rejected:
+            payload["business_redirect_rejected"] = True
+        if redirect.earlier_texts:
+            payload["business_redirect_earlier_texts"] = list(redirect.earlier_texts)
     if message_ids := initial_ticket_message_ids.get(channel_id):
         payload["initial_ticket_message_ids"] = sorted(message_ids)
     return _write_json(_TICKET_STATE_DIR / f"{channel_id}.json", payload)
@@ -563,6 +623,7 @@ def clear_ticket_channel_state(
     ticket_owner_user_id_by_channel.pop(channel_id, None)
     team_handoff_notice_by_channel.pop(channel_id, None)
     channels_awaiting_initial_button_press.discard(channel_id)
+    pending_business_redirects.pop(channel_id, None)
     initial_ticket_prompt_by_channel.pop(channel_id, None)
     initial_ticket_message_ids.pop(channel_id, None)
     restored_initial_ticket_message_ids.pop(channel_id, None)
@@ -612,11 +673,11 @@ def mark_ticket_channel_stopped(
     channel_id: int,
     *,
     reason: TicketStopReason = "runtime_error",
-) -> None:
+) -> bool:
     stopped_channels.add(channel_id)
     stop_reasons_by_channel[channel_id] = reason
     deferred_ticket_reply_input_ids.pop(channel_id, None)
-    persist_ticket_state(channel_id)
+    return persist_ticket_state(channel_id)
 
 
 def remember_ticket_owner_user_id(channel_id: int, user_id: int) -> None:

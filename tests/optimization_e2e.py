@@ -841,12 +841,16 @@ print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":
         state.mark_ticket_awaiting_initial_button(802)
         business_channel = _FakeDiscordChannel(802)
         business_channel.category = SimpleNamespace(id=1)
+        business_channel.guild = SimpleNamespace(me=object())
+        business_channel.permissions_for = lambda _: SimpleNamespace(read_message_history=True)
+        welcome = SimpleNamespace(id=42, author=SimpleNamespace(bot=True), components=[])
+        business_channel.history_messages.append(welcome)
         interaction = SimpleNamespace(
             channel=business_channel,
             channel_id=802,
             client=bot,
             user=SimpleNamespace(id=42),
-            message=SimpleNamespace(components=[], id=42),
+            message=welcome,
             edit_original_response=AsyncMock(),
             response=SimpleNamespace(is_done=lambda: False, defer=AsyncMock()),
         )
