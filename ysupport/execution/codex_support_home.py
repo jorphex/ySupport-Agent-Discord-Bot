@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import errno
 import logging
 import os
 from pathlib import Path
@@ -9,6 +10,11 @@ import shutil
 import stat
 from urllib.parse import urlparse
 from uuid import uuid4
+
+
+_CONFIG_FILENAME = "config.toml"
+_AUTH_FILENAME = "auth.json"
+_INSTRUCTIONS_FILENAME = "ysupport_instructions.md"
 
 
 @dataclass(frozen=True)
@@ -78,6 +84,25 @@ def validate_codex_state_directory(directory: str | Path, *, require_owner: bool
         raise PermissionError(f"Cannot write Codex state under {existing}.")
 
 
+def validate_codex_support_home(
+    codex_home: str | Path, *, auth_link_source: str | Path | None = None,
+) -> None:
+    home_dir = Path(codex_home)
+    validate_codex_state_directory(home_dir, require_owner=True)
+    filenames = [_INSTRUCTIONS_FILENAME, _CONFIG_FILENAME]
+    if auth_link_source:
+        filenames.append(_AUTH_FILENAME)
+    for filename in filenames:
+        path = home_dir / filename
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        # Preparation replaces symbolic links themselves, including links to directories.
+        if stat.S_ISDIR(mode):
+            raise IsADirectoryError(errno.EISDIR, "Configured Codex home file path is a directory", path)
+
+
 def prepare_codex_support_home(
     *,
     codex_home: str | Path,
@@ -88,11 +113,11 @@ def prepare_codex_support_home(
 ) -> CodexSupportHome:
     home_dir = Path(codex_home)
     home_dir.mkdir(parents=True, exist_ok=True)
-    validate_codex_state_directory(home_dir, require_owner=True)
+    validate_codex_support_home(home_dir, auth_link_source=auth_link_source)
 
-    config_path = home_dir / "config.toml"
-    auth_path = home_dir / "auth.json"
-    instructions_path = home_dir / "ysupport_instructions.md"
+    config_path = home_dir / _CONFIG_FILENAME
+    auth_path = home_dir / _AUTH_FILENAME
+    instructions_path = home_dir / _INSTRUCTIONS_FILENAME
     normalized_ysupport_mcp_url = ysupport_mcp_url.strip()
     normalized_mcp_server_api_key = mcp_server_api_key.strip()
     if bool(normalized_ysupport_mcp_url) != bool(normalized_mcp_server_api_key):
@@ -145,13 +170,9 @@ def prepare_codex_auth_link(
         )
     source_resolved = auth_link_source_path.resolve(strict=True)
     home_auth_path.parent.mkdir(parents=True, exist_ok=True)
-    if home_auth_path.is_symlink():
-        current_target = home_auth_path.resolve(strict=False)
-        if current_target == source_resolved:
-            return auth_link_source_path
-    elif home_auth_path.exists():
-        if home_auth_path.resolve(strict=False) == source_resolved:
-            return auth_link_source_path
+    # A broken or looping destination can be replaced without resolving it.
+    if Path(os.path.realpath(home_auth_path, strict=False)) == source_resolved:
+        return auth_link_source_path
     temporary_link = home_auth_path.with_name(
         f".{home_auth_path.name}.{uuid4().hex}.tmp"
     )

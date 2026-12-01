@@ -210,6 +210,51 @@ class TicketExecutionStatusTests(unittest.TestCase):
             self.assertEqual(list(root.iterdir()), [blocked])
             self.assertEqual(blocked.read_text(encoding="utf-8"), "# fixture")
 
+    def test_smoke_probe_detects_blocked_home_files_without_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            auth_source = root / "auth-source.json"
+            auth_source.write_text("{}", encoding="utf-8")
+            with patch.multiple(
+                config,
+                TICKET_EXECUTION_ENDPOINT="codex_support_exec",
+                TICKET_EXECUTION_FALLBACK_ENDPOINT="",
+                TICKET_EXECUTION_CANARY_ENDPOINT="",
+                TICKET_EXECUTION_SHADOW_ENDPOINT="",
+                TICKET_EXECUTION_CODEX_SESSION_DIR=str(root / "sessions"),
+                TICKET_EXECUTION_CODEX_YSUPPORT_MCP_URL="http://127.0.0.1:8001/mcp",
+                MCP_SERVER_API_KEY="fixture",
+            ):
+                for filename in ("config.toml", "ysupport_instructions.md", "auth.json"):
+                    with self.subTest(filename=filename):
+                        home = root / f"home-{filename}"
+                        blocked = home / filename
+                        blocked.mkdir(parents=True)
+                        with patch.multiple(
+                            config,
+                            TICKET_EXECUTION_CODEX_HOME=str(home),
+                            TICKET_EXECUTION_CODEX_AUTH_LINK_SOURCE=str(auth_source),
+                        ):
+                            result = _probe_endpoint_smoke()
+                        self.assertFalse(result["ok"])
+                        self.assertIn(filename, result["error"])
+                        self.assertEqual(list(home.iterdir()), [blocked])
+
+                home = root / "replaceable"
+                (home / "auth.json").mkdir(parents=True)
+                linked = home / "config.toml"
+                linked.symlink_to(home / "auth.json", target_is_directory=True)
+                with patch.multiple(
+                    config,
+                    TICKET_EXECUTION_CODEX_HOME=str(home),
+                    TICKET_EXECUTION_CODEX_AUTH_LINK_SOURCE=None,
+                ):
+                    result = _probe_endpoint_smoke()
+                self.assertTrue(result["ok"], result["error"])
+                self.assertTrue(linked.is_symlink())
+                self.assertFalse((root / "sessions").exists())
+                self.assertEqual(auth_source.read_text(encoding="utf-8"), "{}")
+
     def test_preparing_another_users_codex_home_leaves_it_untouched(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             home = Path(temp_dir)
@@ -221,6 +266,43 @@ class TicketExecutionStatusTests(unittest.TestCase):
                         mcp_server_api_key="",
                     )
             self.assertEqual(list(home.iterdir()), [])
+
+    def test_smoke_and_startup_handle_a_looping_auth_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            home = root / "home"
+            home.mkdir()
+            source = root / "operator-auth.json"
+            source.write_text("{}", encoding="utf-8")
+            link = home / "auth.json"
+            link.symlink_to(link.name)
+            with patch.multiple(
+                config,
+                TICKET_EXECUTION_ENDPOINT="codex_support_exec",
+                TICKET_EXECUTION_FALLBACK_ENDPOINT="",
+                TICKET_EXECUTION_CANARY_ENDPOINT="",
+                TICKET_EXECUTION_SHADOW_ENDPOINT="",
+                TICKET_EXECUTION_CODEX_HOME=str(home),
+                TICKET_EXECUTION_CODEX_SESSION_DIR=str(root / "sessions"),
+                TICKET_EXECUTION_CODEX_AUTH_LINK_SOURCE=str(source),
+                TICKET_EXECUTION_CODEX_YSUPPORT_MCP_URL="http://127.0.0.1:8001/mcp",
+                MCP_SERVER_API_KEY="fixture",
+            ):
+                smoke = _probe_endpoint_smoke()
+            self.assertTrue(smoke["ok"], smoke["error"])
+            self.assertEqual(list(home.iterdir()), [link])
+            self.assertEqual(link.readlink(), Path(link.name))
+
+            prepare_codex_support_home(
+                codex_home=home, ysupport_mcp_url="", mcp_server_api_key="", auth_link_source=source,
+            )
+            self.assertEqual(link.resolve(strict=True), source)
+            link_metadata = link.lstat()
+            prepare_codex_support_home(
+                codex_home=home, ysupport_mcp_url="", mcp_server_api_key="", auth_link_source=source,
+            )
+            self.assertEqual(link.lstat().st_ino, link_metadata.st_ino)
+            self.assertEqual(source.read_text(encoding="utf-8"), "{}")
 
     def test_missing_session_directory_is_reported_without_creation(self) -> None:
         original_session_dir = config.TICKET_EXECUTION_CODEX_SESSION_DIR
