@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ysupport.config import DOCS_SOURCE_ROOT
+from ysupport.ingestion.source_files import write_text_if_changed
 
 DOC_SOURCES = {
     "yearn": {
@@ -115,16 +116,6 @@ def extract_yip_metadata(source_path, content):
         "discussion_link": discussion_link,
     }
 
-
-def sanitize_for_id(text: str) -> str:
-    """
-    Sanitizes a string to be a valid ASCII ID by removing non-ASCII characters,
-    replacing spaces and slashes with hyphens, and converting to lowercase.
-    """
-    text = text.replace('/', '-').replace('\\', '-').replace(' ', '-')
-    text = text.encode('ascii', 'ignore').decode('ascii')
-    text = re.sub(r'[^\w\-\.]', '', text)
-    return text.lower()
 
 def stable_doc_id(source_path: str) -> str:
     """
@@ -340,7 +331,7 @@ def chunk_text_by_lines(text, model=TOKEN_ENCODING_MODEL, max_tokens=500, overla
 
     lines = text.splitlines()
     chunks = []
-    current_lines = []
+    current_lines: list[tuple[str, int]] = []
     current_tokens = 0
 
     def line_token_count(line):
@@ -349,14 +340,14 @@ def chunk_text_by_lines(text, model=TOKEN_ENCODING_MODEL, max_tokens=500, overla
         except Exception:
             return len(encoding.encode(line))
 
-    def build_overlap(lines_to_overlap):
+    def build_overlap(lines_to_overlap: list[tuple[str, int]]) -> tuple[list[tuple[str, int]], int]:
         if overlap_tokens <= 0:
             return [], 0
         overlap_lines = []
         overlap_count = 0
-        for line in reversed(lines_to_overlap):
-            overlap_lines.append(line)
-            overlap_count += line_token_count(line)
+        for line, token_count in reversed(lines_to_overlap):
+            overlap_lines.append((line, token_count))
+            overlap_count += token_count
             if overlap_count >= overlap_tokens:
                 break
         overlap_lines.reverse()
@@ -366,26 +357,26 @@ def chunk_text_by_lines(text, model=TOKEN_ENCODING_MODEL, max_tokens=500, overla
         line_tokens = line_token_count(line)
         if line_tokens > max_tokens:
             if current_lines:
-                chunk_text = "\n".join(current_lines).strip()
+                chunk_text = "\n".join(line for line, _ in current_lines).strip()
                 if chunk_text:
                     chunks.append(chunk_text)
             subchunks = chunk_text_by_tokens(line, model=model, max_tokens=max_tokens, overlap_tokens=overlap_tokens)
-            chunks.extend([c for c in subchunks if c.strip()])
+            chunks.extend(subchunks)
             current_lines = []
             current_tokens = 0
             continue
 
         if current_tokens + line_tokens > max_tokens and current_lines:
-            chunk_text = "\n".join(current_lines).strip()
+            chunk_text = "\n".join(line for line, _ in current_lines).strip()
             if chunk_text:
                 chunks.append(chunk_text)
             current_lines, current_tokens = build_overlap(current_lines)
 
-        current_lines.append(line)
+        current_lines.append((line, line_tokens))
         current_tokens += line_tokens
 
     if current_lines:
-        chunk_text = "\n".join(current_lines).strip()
+        chunk_text = "\n".join(line for line, _ in current_lines).strip()
         if chunk_text:
             chunks.append(chunk_text)
 
@@ -515,19 +506,6 @@ def process_markdown_files(source_dir, excluded_folders, source_type="documentat
         )
     return documents
 
-
-def write_text_if_changed(path: Path, content: str) -> bool:
-    try:
-        if path.read_text(encoding="utf-8") == content:
-            return False
-    except FileNotFoundError:
-        pass
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = path.with_suffix(f"{path.suffix}.tmp")
-    temp_path.write_text(content, encoding="utf-8")
-    temp_path.replace(path)
-    return True
 
 def process_section(documents, section_content, filename, source_path, doc_title, h2, h3, h4, parent_h2, parent_h3, file_chunk_counter, yip_metadata, source_type, source_url, doc_last_modified):
     """

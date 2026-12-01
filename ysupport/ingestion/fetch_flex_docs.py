@@ -2,13 +2,13 @@ from __future__ import annotations
 
 from html import unescape
 from html.parser import HTMLParser
-from pathlib import Path
 import re
 from typing import Iterable
 from urllib import request
 from urllib.parse import urlparse
 
 from ysupport.config import DOCS_SOURCE_ROOT
+from ysupport.ingestion.source_files import write_text_if_changed as write_markdown_file
 
 
 LLMS_URL = "https://flexmeow.com/llms.txt"
@@ -190,19 +190,6 @@ def render_markdown_document(*, title: str, source_url: str, body: str) -> str:
         f"# {title}\n\n"
         f"{body.strip()}\n"
     )
-
-
-def write_markdown_file(path: Path, content: str) -> bool:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        if path.read_text(encoding="utf-8") == content:
-            return False
-    except FileNotFoundError:
-        pass
-    temp_path = path.with_suffix(f"{path.suffix}.tmp")
-    temp_path.write_text(content, encoding="utf-8")
-    temp_path.replace(path)
-    return True
 
 
 def slug_from_url(url: str) -> str:
