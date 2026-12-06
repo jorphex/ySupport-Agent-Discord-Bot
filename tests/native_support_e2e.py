@@ -105,6 +105,10 @@ def failures(case, calls, turns):
     for name in checks.get("no_tools", []):
         if any(call["tool"] == name for call in calls):
             errors.append(f"Unwanted call: {name}")
+    for expected in checks.get("contract_reads", []):
+        if not any(row.get("ok") and all(row.get(key) == value for key, value in expected.items())
+                   for call in calls for row in call.get("contract_results", [])):
+            errors.append(f"Missing contract read: {expected}")
     for lookup in case.get("lookups", []):
         if not lookup.get("required", True):
             continue
@@ -354,7 +358,31 @@ async def run(args, *, command_override=None, cases_override=None):
             return (json.dumps(matched["result"]) if isinstance(matched["result"], (dict, list)) else str(matched["result"])) if matched else "No matching observation in the controlled provider fixture."
 
         async def inspect_onchain(**args):
-            return rpc_observation("transaction", {"chain": args["chain"], "tx_hash": args.get("tx_hash", "")})
+            if args["mode"] == "logs":
+                query = {"chain": args["chain"], "address": args["address"]}
+                matched = observation("logs", query, transport="internal_rpc")
+                record = calls[-1]
+                record.update(fixture_matched=False, args=args)
+                if matched is None:
+                    return "No matching observation in the controlled provider fixture."
+                snapshot = matched["result"]
+                latest = snapshot["latest_block"]
+                start, end = [onchain_tools._parse_block_identifier_with_latest(args.get(key), latest_block=latest)
+                              for key in ("from_block", "to_block")]
+                start = latest if start in (None, "latest") else start
+                end = latest if end in (None, "latest") else end
+                if not isinstance(start, int) or not isinstance(end, int) or not 1 <= end - start + 1 <= 5000:
+                    return "A bounded block range is required in this log fixture."
+                topics = json.loads(args.get("topics_json") or "[]")
+                logs = [row for row in snapshot["logs"] if start <= row["block_number"] <= end
+                        and len(topics) <= len(row["topics"])
+                        and all(wanted is None or actual in map(str.lower, wanted if isinstance(wanted, list) else [wanted])
+                                for wanted, actual in zip(topics, row["topics"]))][:args.get("max_results", 10)]
+                record["fixture_matched"] = bool(logs)
+                return json.dumps({"chain": args["chain"], "logs": logs})
+            result = rpc_observation("transaction", {"chain": args["chain"], "tx_hash": args.get("tx_hash", "")})
+            calls[-1]["args"] = args
+            return result
 
         async def positions(**args):
             return rpc_observation("positions", {"wallet": args["user_address_or_ens"]})
@@ -374,7 +402,10 @@ async def run(args, *, command_override=None, cases_override=None):
             addresses = [value for entry in batch for value in json.loads(entry.get("args_json", "[]")) if isinstance(value, str) and re.fullmatch(r"0x[0-9a-fA-F]{40}", value)]
             if len(vaults) != 1 or not addresses:
                 return "No matching observation in the controlled provider fixture."
-            matched = observation("contract_batch", {"chain": args["chain"], "tx_hash": args.get("tx_hash", ""), "vault": next(iter(vaults)), "wallet": addresses[0]}, transport="internal_rpc")
+            query = {"chain": args["chain"], "tx_hash": args.get("tx_hash", ""), "vault": next(iter(vaults)), "wallet": addresses[0]}
+            if args.get("block_identifier") not in (None, "latest"):
+                query["block_identifier"] = str(args["block_identifier"])
+            matched = observation("contract_batch", query, transport="internal_rpc")
             record = calls[-1]
             record.update(fixture_matched=False, requests=batch)
             if matched is None:
@@ -408,6 +439,8 @@ async def run(args, *, command_override=None, cases_override=None):
                 except Exception as exc:
                     selected.append({"ok": False, "error": str(exc)})
             record["fixture_matched"] = any(row["ok"] for row in selected)
+            record["contract_results"] = [{**row, "args": [arg.lower() if isinstance(arg, str) else arg for arg in row["args"]]}
+                                          for row in selected if row["ok"]]
             value["results"] = selected
             value["complete"] = all(row["ok"] for row in selected)
             return json.dumps(value)

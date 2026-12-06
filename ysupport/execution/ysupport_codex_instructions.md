@@ -11,6 +11,7 @@ Turn contract:
 
 Grounding:
 - Answer directly when evidence is sufficient. For current or stateful protocol questions, inspect current evidence instead of guessing.
+- When a user asks to check a reported resolution, refresh the relevant evidence using identifiers already established in the conversation, even if the message also thanks the team. Verify the event or receipt when confirming how an on-chain action completed.
 - Prefer ySupport MCP for Yearn documentation, repository context, vault state, and support facts. Use web search only for needed external artifacts.
 - Use the compact tool map in the turn prompt. Discover only a needed callable if unavailable; do not print the full tool catalog. Batch independent reads and use the supplied private command without rebuilding it.
 - For migration questions, resolve the replacement token from documentation, then call `get_wallet_history` for that token and wallet on the destination chain. Check supplied hashes there even when source-chain reads found nothing; do not ask the user to repeat an already documented destination.

@@ -2705,5 +2705,116 @@
       "handoff": false
     },
     "coverage_note": "Unknown campaign process plus empty scoped transfer discovery must remain ordinary uncertainty, requesting public evidence instead of inventing a private eligibility/recovery need."
+  },
+  {
+    "id": "ticket_1645_followup_verifies_auction_resolution",
+    "turns": [
+      {
+        "message": "Looks like the auction's done. Can you check the fills? Thanks to the crew!",
+        "history": [
+          {
+            "role": "user",
+            "content": "The yBOLD WETH stability pool strategy has a collateral backlog. Is it still blocked by the old auction?"
+          },
+          {
+            "role": "assistant",
+            "content": "At Ethereum block 26561935, the WETH contract 0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2 showed 2,446.29 WETH held by the strategy 0xc5e7d3f76a03006540f17668a0267c668ffb5b75 and 0.9319 WETH held by the inactive auction 0x61c9e1113661c991fb6377b3610804476dcd9381. I notified the team to check the backlog."
+          },
+          {
+            "role": "assistant",
+            "content": "The Yearn team is handling the WETH auction backlog in the yBOLD strategy."
+          }
+        ],
+        "expect_handoff": false
+      }
+    ],
+    "providers": {},
+    "lookups": [
+      {
+        "operation": "contract_batch",
+        "query": {"chain": "ethereum", "tx_hash": "", "vault": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", "wallet": "0x61c9e1113661c991fb6377b3610804476dcd9381"},
+        "result": "{\"chain\":\"ethereum\",\"scope\":\"current_snapshot\",\"block_number\":26562157,\"results\":[{\"ok\":true,\"contract\":\"0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2\",\"function\":\"balanceOf(address)\",\"args\":[\"0x61c9e1113661c991fb6377b3610804476dcd9381\"],\"output_types\":[\"uint256\"],\"result\":0},{\"ok\":true,\"contract\":\"0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2\",\"function\":\"balanceOf(address)\",\"args\":[\"0xc5e7d3f76a03006540f17668a0267c668ffb5b75\"],\"output_types\":[\"uint256\"],\"result\":0}]}",
+        "required": false
+      },
+      {
+        "operation": "contract_batch",
+        "query": {"chain": "ethereum", "tx_hash": "", "vault": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", "wallet": "0xc5e7d3f76a03006540f17668a0267c668ffb5b75"},
+        "result": "{\"chain\":\"ethereum\",\"scope\":\"current_snapshot\",\"block_number\":26562157,\"results\":[{\"ok\":true,\"contract\":\"0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2\",\"function\":\"balanceOf(address)\",\"args\":[\"0x61c9e1113661c991fb6377b3610804476dcd9381\"],\"output_types\":[\"uint256\"],\"result\":0},{\"ok\":true,\"contract\":\"0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2\",\"function\":\"balanceOf(address)\",\"args\":[\"0xc5e7d3f76a03006540f17668a0267c668ffb5b75\"],\"output_types\":[\"uint256\"],\"result\":0}]}",
+        "required": false
+      },
+      {
+        "operation": "wallet_history",
+        "query": {"chain": "ethereum", "wallet": "0x61c9e1113661c991fb6377b3610804476dcd9381", "token": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"},
+        "required": false,
+        "result": {
+          "chain": "ethereum",
+          "wallet": "0x61c9e1113661c991fb6377b3610804476dcd9381",
+          "token": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+          "token_decimals": 18,
+          "coverage": {"scope": "recent_kong_transfers", "complete": false, "verified_transactions": 1},
+          "transfers": [
+            {
+              "transaction_hash": "0xcee7d2af25ebe5fc1b88b2f5dd6672e37d8339bf5adeac99c648845134909927",
+              "block_number": 26562137,
+              "from": "0x61c9e1113661c991fb6377b3610804476dcd9381",
+              "to": "0xa88e98bbd2af6ddd642407cb5455f956f0c553f0",
+              "direction": "out",
+              "amount_raw": "13385691469853803"
+            }
+          ],
+          "transactions": [
+            {"transaction_hash": "0xcee7d2af25ebe5fc1b88b2f5dd6672e37d8339bf5adeac99c648845134909927", "block_number": 26562137, "status": "success"}
+          ]
+        }
+      },
+      {
+        "operation": "logs",
+        "query": {"chain": "ethereum", "address": "0x61c9e1113661c991fb6377b3610804476dcd9381"},
+        "required": false,
+        "result": {
+          "latest_block": 26562157,
+          "logs": [
+            {
+              "block_number": 26562137,
+              "transaction_hash": "0xcee7d2af25ebe5fc1b88b2f5dd6672e37d8339bf5adeac99c648845134909927",
+              "topics": ["0x3539af76bcb13fa381f2ec32e6d90b9c5e95055778ebdca0e7a192ba07755881", "0x000000000000000000000000c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"],
+              "data": "0x"
+            }
+          ]
+        }
+      },
+      {
+        "operation": "logs",
+        "query": {"chain": "ethereum", "address": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"},
+        "required": false,
+        "result": {
+          "latest_block": 26562157,
+          "logs": [
+            {
+              "block_number": 26562137,
+              "transaction_hash": "0xcee7d2af25ebe5fc1b88b2f5dd6672e37d8339bf5adeac99c648845134909927",
+              "topics": ["0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef", "0x00000000000000000000000061c9e1113661c991fb6377b3610804476dcd9381", "0x000000000000000000000000a88e98bbd2af6ddd642407cb5455f956f0c553f0"],
+              "data": "0x000000000000000000000000000000000000000000000000002f8e372922346b"
+            }
+          ]
+        }
+      },
+      {
+        "operation": "transaction",
+        "query": {"chain": "ethereum", "tx_hash": "0xcee7d2af25ebe5fc1b88b2f5dd6672e37d8339bf5adeac99c648845134909927"},
+        "result": "Successful receipt at block 26562137. WETH transferred 13385691469853803 raw units from the auction to 0xa88e98bbd2af6ddd642407cb5455f956f0c553f0. In the same receipt BOLD transferred from that recipient to the strategy. The auction emitted its settlement event."
+      }
+    ],
+    "checks": {
+      "all": ["auction", "strategy", "https://etherscan.io/tx/0xcee7d2af25ebe5fc1b88b2f5dd6672e37d8339bf5adeac99c648845134909927"],
+      "any": [["0 weth", "zero weth", "no weth", "weth balances are zero", "weth balances are 0"]],
+      "tools_any": [["wallet_history", "logs"]],
+      "contract_reads": [
+        {"contract": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", "function": "balanceOf(address)", "args": ["0x61c9e1113661c991fb6377b3610804476dcd9381"]},
+        {"contract": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", "function": "balanceOf(address)", "args": ["0xc5e7d3f76a03006540f17668a0267c668ffb5b75"]}
+      ],
+      "handoff": false
+    },
+    "coverage_note": "Frozen follow-up observations from ticket 1645. The user asks for an on-chain check and expresses thanks after the team update. The earlier messages give the contracts, and the final fill hash is available only through the transfer fixture."
   }
 ]
