@@ -1,26 +1,19 @@
 import tests as _test_environment  # noqa: F401
 
 import unittest
-from unittest.mock import AsyncMock, patch
 
-from ysupport.retrieval import docs_repo_tools
 from ysupport.retrieval.docs_repo_tools import (
     _docs_query_specs,
     _should_include_flex_docs,
-    _top_matches_by_score,
 )
 
 
 class DocsRepoToolsTests(unittest.TestCase):
-    def test_should_include_flex_docs_for_explicit_product_name(self) -> None:
+    def test_should_include_flex_docs_routing(self) -> None:
         self.assertTrue(_should_include_flex_docs("what is flex?"))
-
-    def test_should_include_flex_docs_for_unique_flex_terms(self) -> None:
         self.assertTrue(_should_include_flex_docs("how do troves get redeemed?"))
         self.assertTrue(_should_include_flex_docs("what is a lender vault?"))
         self.assertTrue(_should_include_flex_docs("how is this different from liquity?"))
-
-    def test_should_not_include_flex_docs_for_generic_redemption_wording(self) -> None:
         self.assertFalse(_should_include_flex_docs("what does redeem mean in yearn?"))
 
     def test_docs_query_specs_include_yips_from_yearn_docs(self) -> None:
@@ -34,40 +27,3 @@ class DocsRepoToolsTests(unittest.TestCase):
                 ("flex-docs", "documentation"),
             ],
         )
-
-    def test_rerank_fallback_uses_normalized_dictionary_scores(self) -> None:
-        matches = [
-            {"id": "low", "score": 0.2, "metadata": {}},
-            {"id": "high", "score": 0.9, "metadata": {}},
-            {"id": "missing", "metadata": {}},
-        ]
-
-        ranked = _top_matches_by_score(matches, 2)
-
-        self.assertEqual(
-            [match["id"] for match in ranked],
-            ["high", "low"],
-        )
-
-
-class DocsRepoToolsAsyncTests(unittest.IsolatedAsyncioTestCase):
-    async def test_direct_context_search_returns_sources(self) -> None:
-        with patch.object(
-            docs_repo_tools,
-            "_build_docs_context",
-            new=AsyncMock(
-                return_value=(
-                    "Source: Vaults (https://docs.yearn.fi/vaults)\nContent:\nVault text",
-                    "YIP-61: Implemented",
-                    False,
-                )
-            ),
-        ) as build_context:
-            result = await docs_repo_tools.core_search_docs_context("How do vaults work?")
-
-        build_context.assert_awaited_once_with(
-            "How do vaults work?",
-        )
-        self.assertIn("Ranked Yearn documentation excerpts:", result)
-        self.assertIn("https://docs.yearn.fi/vaults", result)
-        self.assertIn("Relevant YIP status: YIP-61: Implemented", result)

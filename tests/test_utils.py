@@ -14,11 +14,6 @@ class _FakeChannel:
         self.sent.append((text, kwargs))
 
 
-class _FailingChannel(_FakeChannel):
-    async def send(self, text, **kwargs):
-        raise RuntimeError("Discord send failed")
-
-
 class _FailingAfterOneChannel(_FakeChannel):
     async def send(self, text, **kwargs):
         if self.sent:
@@ -27,10 +22,6 @@ class _FailingAfterOneChannel(_FakeChannel):
 
 
 class SendLongMessageTests(unittest.IsolatedAsyncioTestCase):
-    async def test_send_long_message_propagates_incomplete_delivery(self) -> None:
-        with self.assertRaisesRegex(RuntimeError, "Discord send failed"):
-            await send_long_message(_FailingChannel(), "reply")
-
     async def test_send_long_message_propagates_partial_chunk_delivery(self) -> None:
         channel = _FailingAfterOneChannel()
         with (

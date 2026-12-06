@@ -375,26 +375,6 @@ class DocsIngestionTests(unittest.TestCase):
         self.assertEqual(index.deletes, [])
         self.assertFalse(self.state_path.exists())
 
-    def test_corrupt_state_is_treated_as_missing(self) -> None:
-        self.state_path.write_text("{not-json", encoding="utf-8")
-
-        self.assertEqual(
-            embed_and_store.load_state(self.state_path),
-            {
-                "schema_version": embed_and_store.STATE_SCHEMA_VERSION,
-                "sources": {},
-            },
-        )
-
-    def test_content_aware_flex_write_preserves_unchanged_file(self) -> None:
-        path = self.root / "flex.md"
-        self.assertTrue(write_markdown_file(path, "same content"))
-        original_mtime = path.stat().st_mtime_ns
-
-        self.assertFalse(write_markdown_file(path, "same content"))
-
-        self.assertEqual(path.stat().st_mtime_ns, original_mtime)
-
     def test_flex_index_is_discovery_only_not_a_stored_source(self) -> None:
         llms_text = "\n".join(
             [

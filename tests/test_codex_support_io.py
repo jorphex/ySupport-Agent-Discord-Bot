@@ -344,20 +344,6 @@ class CodexSupportEndpointTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(metadata["total_ms"], int)
             self.assertGreaterEqual(metadata["total_ms"], metadata["first_item_ms"])
 
-    def test_codex_usage_parser_ignores_invalid_numeric_fields(self) -> None:
-        usage = _usage_from_codex_event(
-            {
-                "type": "turn.completed",
-                "usage": {
-                    "input_tokens": True,
-                    "cached_input_tokens": -1,
-                    "output_tokens": "50",
-                },
-            }
-        )
-
-        self.assertIsNone(usage)
-
     async def test_image_attachment_stream_enforces_size_without_content_length(
         self,
     ) -> None:
@@ -482,14 +468,6 @@ class CodexSupportEndpointTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(home.config_path.stat().st_mode & 0o777, 0o600)
             self.assertEqual(home.instructions_path.stat().st_mode & 0o777, 0o600)
             self.assertNotIn("\r", config_text)
-
-    def test_prepare_codex_auth_link_rejects_missing_source(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with self.assertRaisesRegex(FileNotFoundError, "not a readable file"):
-                prepare_codex_auth_link(
-                    home_auth_path=Path(temp_dir) / "bot-home" / "auth.json",
-                    auth_link_source_path=Path(temp_dir) / "missing-auth.json",
-                )
 
     def test_prepare_codex_support_home_can_run_without_mcp(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

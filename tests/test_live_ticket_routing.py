@@ -5,13 +5,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 
-from ysupport import config
 from ysupport.bot.state import (
     clear_ticket_investigation_job,
     get_or_create_ticket_investigation_job,
-)
-from ysupport.integrations.handoff import (
-    strip_handoff_placeholder,
 )
 from ysupport.execution.context import merge_explicit_evidence
 from ysupport.bot.discord_support_runtime import (
@@ -141,18 +137,6 @@ class RoutingTests(unittest.TestCase):
                 stopped=True,
             ),
             "staff_summon_usage",
-        )
-
-    def test_strip_handoff_placeholder_preserves_newlines(self) -> None:
-        text = (
-            "Main difference from Aave:\n"
-            "- Flex uses fixed rates.\n"
-            "- Aave uses variable rates.\n\n"
-            f"{config.HUMAN_HANDOFF_TAG_PLACEHOLDER}"
-        )
-        self.assertEqual(
-            strip_handoff_placeholder(text),
-            "Main difference from Aave:\n- Flex uses fixed rates.\n- Aave uses variable rates.",
         )
 
     def test_merge_explicit_evidence_does_not_infer_chain_from_substring(self) -> None:

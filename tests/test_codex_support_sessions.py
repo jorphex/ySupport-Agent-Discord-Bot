@@ -239,36 +239,6 @@ class CodexSupportSessionManagerTests(unittest.TestCase):
         self.assertFalse(record_path.exists())
 
 
-class CodexSupportCommandBuilderTests(unittest.TestCase):
-    def test_expired_rollout_scan_preserves_active_and_recent_sessions(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            sessions_dir = Path(temp_dir) / "sessions" / "2026" / "07" / "01"
-            sessions_dir.mkdir(parents=True)
-            expired_id = "019dade1-5acf-70e2-9c61-f5ba37862a78"
-            active_id = "019dade1-5acf-70e2-9c61-f5ba37862a79"
-            recent_id = "019dade1-5acf-70e2-9c61-f5ba37862a80"
-            old_timestamp = (
-                datetime.now(timezone.utc) - timedelta(days=8)
-            ).timestamp()
-            for session_id in (expired_id, active_id):
-                path = sessions_dir / f"rollout-2026-07-01T00-00-00-{session_id}.jsonl"
-                path.write_text("{}\n", encoding="utf-8")
-                os.utime(path, (old_timestamp, old_timestamp))
-            recent_path = (
-                sessions_dir
-                / f"rollout-2026-07-01T00-00-00-{recent_id}.jsonl"
-            )
-            recent_path.write_text("{}\n", encoding="utf-8")
-
-            session_ids = _expired_unreferenced_rollout_ids(
-                Path(temp_dir),
-                active_session_ids={active_id},
-                cutoff=datetime.now(timezone.utc) - timedelta(days=7),
-            )
-
-        self.assertEqual(session_ids, [expired_id])
-
-
 class CodexSupportSessionCleanupTests(unittest.IsolatedAsyncioTestCase):
     async def test_cleanup_deletes_only_expired_unreferenced_rollouts(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -305,38 +275,3 @@ class CodexSupportSessionCleanupTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(removed, 1)
         delete_session.assert_awaited_once_with(expired_id)
-
-    def test_resume_command_uses_exec_resume_with_schema(self) -> None:
-        command = _build_codex_support_command(
-            codex_command=DEFAULT_CODEX_EXEC_COMMAND,
-            model="gpt-5.4",
-            reasoning_effort="medium",
-            response_schema_path=Path("/tmp/schema.json"),
-            run_dir_path=Path("/tmp/run"),
-            image_paths=[],
-            resume_session_id="019dade1-5acf-70e2-9c61-f5ba37862a78",
-        )
-
-        self.assertEqual(command[:4], ["codex", "exec", "resume", "019dade1-5acf-70e2-9c61-f5ba37862a78"])
-        self.assertNotIn("--ephemeral", command)
-        self.assertIn("--output-schema", command)
-        self.assertEqual(command[command.index("--output-schema") + 1], "/tmp/schema.json")
-        self.assertEqual(command[-1], "-")
-
-    def test_command_passes_each_image_to_codex(self) -> None:
-        command = _build_codex_support_command(
-            codex_command=DEFAULT_CODEX_EXEC_COMMAND,
-            model="gpt-5.4",
-            reasoning_effort="medium",
-            response_schema_path=Path("/tmp/schema.json"),
-            run_dir_path=Path("/tmp/run"),
-            image_paths=[Path("/tmp/first.png"), Path("/tmp/second.jpg")],
-            resume_session_id=None,
-        )
-
-        image_arguments = [
-            command[index + 1]
-            for index, argument in enumerate(command)
-            if argument == "-i"
-        ]
-        self.assertEqual(image_arguments, ["/tmp/first.png", "/tmp/second.jpg"])

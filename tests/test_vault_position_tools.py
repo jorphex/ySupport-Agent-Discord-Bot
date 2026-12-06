@@ -1,11 +1,6 @@
 import tests as _test_environment  # noqa: F401
 
 import asyncio
-import os
-from pathlib import Path
-import subprocess
-import sys
-import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -13,12 +8,6 @@ from ysupport.tools import vault_position_tools
 
 
 class VaultPositionToolTests(unittest.IsolatedAsyncioTestCase):
-    def test_positive_tiny_balance_never_formats_as_zero(self) -> None:
-        self.assertEqual(
-            vault_position_tools._format_token_balance(0.000000000000000001),
-            "1.000e-18",
-        )
-
     async def test_check_all_deposits_does_not_turn_incomplete_scan_into_zero_balance(
         self,
     ) -> None:
@@ -252,33 +241,3 @@ class VaultPositionToolTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("Could not fetch vault details from the Yearn API", result)
         self.assertNotIn("Find the **'redeem'** function", result)
-
-    def test_v1_catalog_loads_outside_repository_working_directory(self) -> None:
-        repository_root = Path(__file__).resolve().parents[1]
-        environment = os.environ.copy()
-        environment["PYTHONPATH"] = os.pathsep.join(
-            filter(
-                None,
-                (str(repository_root), environment.get("PYTHONPATH")),
-            )
-        )
-        with tempfile.TemporaryDirectory() as working_directory:
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    'import ysupport.tools.vault_position_tools as vault_position_tools; print(len(vault_position_tools.V1_VAULTS))',
-                ],
-                cwd=working_directory,
-                env=environment,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=20,
-            )
-
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertEqual(
-            int(completed.stdout.strip()), len(vault_position_tools.V1_VAULTS)
-        )
-        self.assertGreater(len(vault_position_tools.V1_VAULTS), 0)

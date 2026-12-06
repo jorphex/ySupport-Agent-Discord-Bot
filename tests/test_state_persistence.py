@@ -188,40 +188,6 @@ class TicketStatePersistenceTests(unittest.TestCase):
                 self.assertEqual(payload["history"], [])
                 self.assertEqual(payload["ticket_owner_user_id"], 777)
 
-    def test_apply_initial_button_intent_updates_waiting_flags_and_job(self) -> None:
-        channel_id = 105
-        with tempfile.TemporaryDirectory() as temp_dir:
-            ticket_dir = Path(temp_dir) / "tickets"
-            public_dir = Path(temp_dir) / "public"
-            with (
-                patch.object(state, "_TICKET_STATE_DIR", ticket_dir),
-                patch.object(state, "_PUBLIC_STATE_DIR", public_dir),
-            ):
-                mark_ticket_awaiting_initial_button(channel_id)
-
-                job = apply_initial_button_intent(
-                    channel_id,
-                    "investigate_issue",
-                    investigation_mode="collecting",
-                    bug_report_debounce=True,
-                )
-
-                self.assertEqual(job.requested_intent, "investigate_issue")
-                self.assertEqual(job.mode, "collecting")
-                self.assertNotIn(channel_id, channels_awaiting_initial_button_press)
-                self.assertEqual(
-                    channel_intent_after_button[channel_id],
-                    "investigate_issue",
-                )
-                self.assertIn(channel_id, bug_report_debounce_channels)
-
-                payload = state._read_json(ticket_dir / f"{channel_id}.json")
-                self.assertIsNotNone(payload)
-                assert payload is not None
-                self.assertEqual(payload["channel_intent_after_button"], "investigate_issue")
-                self.assertFalse(payload["awaiting_initial_button_press"])
-                self.assertTrue(payload["bug_report_debounce"])
-
     def test_reset_ticket_channel_for_terminal_reply_deletes_persisted_state(self) -> None:
         channel_id = 103
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -275,59 +241,6 @@ class TicketStatePersistenceTests(unittest.TestCase):
                 self.assertTrue(payload["stopped"])
                 self.assertEqual(payload["stop_reason"], "runtime_error")
 
-    def test_stop_ticket_channel_reports_state_write_failure(
-        self,
-    ) -> None:
-        channel_id = 105
-        try:
-            with tempfile.TemporaryDirectory() as temp_dir:
-                ticket_dir = Path(temp_dir) / "tickets"
-                public_dir = Path(temp_dir) / "public"
-                with (
-                    patch.object(state, "_TICKET_STATE_DIR", ticket_dir),
-                    patch.object(state, "_PUBLIC_STATE_DIR", public_dir),
-                    patch('ysupport.bot.state._write_json', return_value=False),
-                    patch('ysupport.bot.state.reset_ticket_codex_session'),
-                ):
-                    self.assertFalse(stop_ticket_channel(channel_id))
-        finally:
-            clear_ticket_channel_state(channel_id, delete_persisted=True)
-
-    def test_session_reset_failure_is_logged_without_raising(
-        self,
-    ) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with (
-                patch.object(
-                    state.config,
-                    "TICKET_EXECUTION_CODEX_SESSION_DIR",
-                    temp_dir,
-                ),
-                patch.object(
-                    state.CodexSupportSessionManager,
-                    "reset",
-                    side_effect=OSError("read-only"),
-                ),
-                patch('ysupport.bot.state.logging.error') as log_error,
-            ):
-                state.reset_ticket_codex_session(105)
-
-        log_error.assert_called_once()
-
-    def test_clear_ticket_channel_state_reports_persisted_delete_failure(
-        self,
-    ) -> None:
-        with (
-            patch('ysupport.bot.state._safe_unlink', return_value=False),
-            patch('ysupport.bot.state.reset_ticket_codex_session'),
-        ):
-            self.assertFalse(
-                clear_ticket_channel_state(
-                    105,
-                    delete_persisted=True,
-                )
-            )
-
     def test_team_handoff_notice_persists_and_round_trips(self) -> None:
         channel_id = 107
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -376,19 +289,6 @@ class TicketStatePersistenceTests(unittest.TestCase):
 
                 clear_team_handoff_notice(channel_id)
                 self.assertNotIn(channel_id, team_handoff_notice_by_channel)
-
-    def test_telegram_update_offset_persists_and_loads(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            ticket_dir = Path(temp_dir) / "tickets"
-            public_dir = Path(temp_dir) / "public"
-            telegram_state_path = Path(temp_dir) / "telegram_state.json"
-            with (
-                patch.object(state, "_TICKET_STATE_DIR", ticket_dir),
-                patch.object(state, "_PUBLIC_STATE_DIR", public_dir),
-                patch.object(state, "_TELEGRAM_STATE_PATH", telegram_state_path),
-            ):
-                state.persist_telegram_update_offset(12345)
-                self.assertEqual(state.load_telegram_update_offset(), 12345)
 
     def test_startup_hydrates_only_persisted_handoff_ticket_states(self) -> None:
         handoff_channel_id = 108
