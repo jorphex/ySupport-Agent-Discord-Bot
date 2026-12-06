@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from decimal import Decimal
 import json
 import logging
 import re
@@ -12,8 +13,7 @@ from web3._utils.events import get_event_data
 from ysupport.tools import chain_access
 
 
-_inspect_contract_profile = chain_access.inspect_contract_profile
-ensure_web3_instances = chain_access.ensure_web3_instances
+_RELATIVE_LATEST_RE = re.compile(r"latest([+-]\d+)")
 
 
 def _json_loads_or_default(raw_value: Optional[str], default: Any) -> Any:
@@ -22,7 +22,15 @@ def _json_loads_or_default(raw_value: Optional[str], default: Any) -> Any:
     return json.loads(raw_value)
 
 
-def _parse_block_identifier(value: Optional[Union[str, int]]) -> Optional[Union[str, int]]:
+def _is_relative_latest(value: Optional[Union[str, int]]) -> bool:
+    return isinstance(value, str) and bool(_RELATIVE_LATEST_RE.fullmatch(value.strip().lower()))
+
+
+def _parse_block_identifier(
+    value: Optional[Union[str, int]],
+    *,
+    latest_block: Optional[int] = None,
+) -> Optional[Union[str, int]]:
     if value in (None, ""):
         return None
     if type(value) is int:
@@ -32,11 +40,13 @@ def _parse_block_identifier(value: Optional[Union[str, int]]) -> Optional[Union[
     if not isinstance(value, str):
         raise ValueError("Block identifiers must be numeric or named block tags.")
     normalized = value.strip().lower()
-    relative_latest_match = re.fullmatch(r"latest([+-]\d+)", normalized)
+    relative_latest_match = _RELATIVE_LATEST_RE.fullmatch(normalized)
     if relative_latest_match:
-        raise ValueError(
-            "Relative block identifiers like latest-50000 require a latest_block value."
-        )
+        if latest_block is None:
+            raise ValueError(
+                "Relative block identifiers like latest-50000 require a latest_block value."
+            )
+        return max(latest_block + int(relative_latest_match.group(1)), 0)
     if normalized in {"latest", "earliest", "pending", "safe", "finalized"}:
         return normalized
     number = int(normalized, 16) if normalized.startswith("0x") else int(normalized)
@@ -45,22 +55,7 @@ def _parse_block_identifier(value: Optional[Union[str, int]]) -> Optional[Union[
     return number
 
 
-def _parse_block_identifier_with_latest(
-    value: Optional[Union[str, int]],
-    *,
-    latest_block: Optional[int],
-) -> Optional[Union[str, int]]:
-    if not isinstance(value, str) or value == "":
-        return _parse_block_identifier(value)
-    normalized = value.strip().lower()
-    relative_latest_match = re.fullmatch(r"latest([+-]\d+)", normalized)
-    if relative_latest_match:
-        if latest_block is None:
-            raise ValueError(
-                "Relative block identifiers like latest-50000 require a latest_block value."
-            )
-        return max(latest_block + int(relative_latest_match.group(1)), 0)
-    return _parse_block_identifier(value)
+_parse_block_identifier_with_latest = _parse_block_identifier
 
 
 def _parse_function_signature(signature: str) -> tuple[str, list[str]]:
@@ -269,6 +264,19 @@ def _parse_event_abis(event_abis_json: Optional[str]) -> list[dict[str, Any]]:
     return event_abis
 
 
+def _format_raw_log(log: Any, *, include_event: bool = False) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "address": log["address"],
+        "log_index": log.get("logIndex"),
+        "transaction_hash": log["transactionHash"].hex(),
+        "topics": [topic.hex() for topic in log["topics"]],
+        "data": log["data"],
+    }
+    if include_event:
+        payload = {"event": None, **payload}
+    return payload
+
+
 def _decode_logs_with_abis(
     web3_instance: Web3, logs: list[Any], event_abis: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
@@ -295,16 +303,7 @@ def _decode_logs_with_abis(
             matched = True
             break
         if not matched:
-            decoded.append(
-                {
-                    "event": None,
-                    "address": log["address"],
-                    "log_index": log.get("logIndex"),
-                    "transaction_hash": log["transactionHash"].hex(),
-                    "topics": [topic.hex() for topic in log["topics"]],
-                    "data": log["data"],
-                }
-            )
+            decoded.append(_format_raw_log(log, include_event=True))
     return decoded
 
 
@@ -361,8 +360,9 @@ def _format_token_amount(raw_value: Any, decimals: Any) -> str | None:
         return None
     if decimals < 0 or decimals > 36:
         return None
-    scaled_value = raw_value / (10**decimals)
-    return f"{scaled_value:.18f}".rstrip("0").rstrip(".")
+    scaled_value = Decimal(raw_value) / (Decimal(10) ** decimals)
+    formatted = f"{scaled_value:.18f}".rstrip("0").rstrip(".")
+    return formatted or "0"
 
 
 def _enrich_decoded_logs_with_profiles(
@@ -391,25 +391,8 @@ def _enrich_decoded_logs_with_profiles(
             for value_field in ("value", "assets", "shares"):
                 raw_value = args.get(value_field)
                 if isinstance(raw_value, int):
-                    decimals = None
-                    if (
-                        value_field == "shares"
-                        and profile
-                        and isinstance(profile.get("decimals"), int)
-                    ):
-                        decimals = profile["decimals"]
-                    elif (
-                        value_field == "assets"
-                        and profile
-                        and isinstance(profile.get("asset_decimals"), int)
-                    ):
-                        decimals = profile["asset_decimals"]
-                    elif (
-                        value_field == "value"
-                        and profile
-                        and isinstance(profile.get("decimals"), int)
-                    ):
-                        decimals = profile["decimals"]
+                    decimals_key = "asset_decimals" if value_field == "assets" else "decimals"
+                    decimals = profile.get(decimals_key) if profile else None
                     formatted_value = _format_token_amount(raw_value, decimals)
                     if formatted_value is not None:
                         enriched[f"{value_field}_formatted"] = formatted_value
@@ -523,6 +506,36 @@ def _summarize_transaction_investigation(
     return summary
 
 
+async def _fetch_tx_and_receipt(
+    web3_instance: Web3,
+    tx_hash: str,
+) -> tuple[Any, Any]:
+    return await asyncio.gather(
+        asyncio.to_thread(web3_instance.eth.get_transaction_receipt, tx_hash),
+        asyncio.to_thread(web3_instance.eth.get_transaction, tx_hash),
+    )
+
+
+def _base_tx_payload(
+    *,
+    chain_name: str,
+    tx_hash: str,
+    receipt: Any,
+    transaction: Any,
+    log_count: int,
+) -> dict[str, Any]:
+    return {
+        "chain": chain_name,
+        "transaction_hash": tx_hash,
+        "status": receipt.get("status"),
+        "block_number": receipt.get("blockNumber"),
+        "from": transaction.get("from"),
+        "to": transaction.get("to"),
+        "gas_used": receipt.get("gasUsed"),
+        "log_count": log_count,
+    }
+
+
 async def core_inspect_onchain(
     *,
     chain: str,
@@ -542,7 +555,7 @@ async def core_inspect_onchain(
     max_results: int = 10,
 ) -> str:
     chain_name = chain_access.normalize_chain(chain)
-    web3_instances = ensure_web3_instances()
+    web3_instances = chain_access.ensure_web3_instances()
     if chain_name not in web3_instances:
         return f"Unsupported chain '{chain}'. Supported chains: {', '.join(sorted(web3_instances))}."
 
@@ -563,39 +576,22 @@ async def core_inspect_onchain(
         if mode_normalized == "receipt":
             if not tx_hash:
                 return "tx_hash is required for mode='receipt'."
-            receipt = await asyncio.to_thread(
-                web3_instance.eth.get_transaction_receipt, tx_hash
-            )
-            transaction = await asyncio.to_thread(
-                web3_instance.eth.get_transaction, tx_hash
-            )
+            receipt, transaction = await _fetch_tx_and_receipt(web3_instance, tx_hash)
             logs = list(receipt["logs"])
             event_abis = _parse_event_abis(event_abis_json)
             decoded_logs = _decode_logs_with_abis(
                 web3_instance, logs[:max_results], event_abis
-            )
-            if not decoded_logs:
-                decoded_logs = [
-                    {
-                        "address": log["address"],
-                        "log_index": log.get("logIndex"),
-                        "transaction_hash": log["transactionHash"].hex(),
-                        "topics": [topic.hex() for topic in log["topics"]],
-                        "data": log["data"],
-                    }
-                    for log in logs[:max_results]
-                ]
+            ) or [_format_raw_log(log) for log in logs[:max_results]]
             return _format_structured_output(
                 "Transaction receipt",
                 {
-                    "chain": chain_name,
-                    "transaction_hash": tx_hash,
-                    "status": receipt.get("status"),
-                    "block_number": receipt.get("blockNumber"),
-                    "from": transaction.get("from"),
-                    "to": transaction.get("to"),
-                    "gas_used": receipt.get("gasUsed"),
-                    "log_count": len(logs),
+                    **_base_tx_payload(
+                        chain_name=chain_name,
+                        tx_hash=tx_hash,
+                        receipt=receipt,
+                        transaction=transaction,
+                        log_count=len(logs),
+                    ),
                     "logs_shown": min(len(logs), max_results),
                     "logs": decoded_logs,
                 },
@@ -604,139 +600,93 @@ async def core_inspect_onchain(
         if mode_normalized in {"tx_summary", "tx_investigate"}:
             if not tx_hash:
                 return f"tx_hash is required for mode='{mode_normalized}'."
-            receipt = await asyncio.to_thread(
-                web3_instance.eth.get_transaction_receipt, tx_hash
-            )
-            transaction = await asyncio.to_thread(
-                web3_instance.eth.get_transaction, tx_hash
-            )
+            receipt, transaction = await _fetch_tx_and_receipt(web3_instance, tx_hash)
             logs = list(receipt["logs"])
             summary_block_identifier = _parse_block_identifier(block_identifier)
             if summary_block_identifier is None:
                 summary_block_identifier = receipt.get("blockNumber")
-            event_limit = (
-                len(logs) if mode_normalized == "tx_investigate" else max_results
-            )
+            is_investigate = mode_normalized == "tx_investigate"
+            event_limit = len(logs) if is_investigate else max_results
             decoded_logs = _decode_logs_with_abis(
                 web3_instance,
                 logs[:event_limit],
                 _standard_tx_event_abis(),
             )
-            unique_addresses: list[str] = []
-            seen_addresses: set[str] = set()
-            for log in logs:
-                address = log.get("address")
-                if not address or not Web3.is_address(address):
-                    continue
-                checksum_address = Web3.to_checksum_address(address)
-                if checksum_address in seen_addresses:
-                    continue
-                seen_addresses.add(checksum_address)
-                unique_addresses.append(checksum_address)
-            profile_limit = min(
-                len(unique_addresses), 12 if mode_normalized == "tx_investigate" else 8
-            )
-            contract_profiles = [
-                await _inspect_contract_profile(
-                    web3_instance,
-                    address,
-                    block_identifier=summary_block_identifier,
+            unique_addresses = list(
+                dict.fromkeys(
+                    Web3.to_checksum_address(addr)
+                    for log in logs
+                    if (addr := log.get("address")) and Web3.is_address(addr)
                 )
-                for address in unique_addresses[:profile_limit]
-            ]
+            )
+            profile_limit = min(len(unique_addresses), 12 if is_investigate else 8)
+            profile_sem = asyncio.Semaphore(4)
+
+            async def _profile_one(contract_addr: str) -> dict[str, Any]:
+                async with profile_sem:
+                    return await chain_access.inspect_contract_profile(
+                        web3_instance,
+                        contract_addr,
+                        block_identifier=summary_block_identifier,
+                    )
+
+            contract_profiles = list(
+                await asyncio.gather(
+                    *(_profile_one(addr) for addr in unique_addresses[:profile_limit])
+                )
+            )
             profiles_by_address = {
                 profile["address"]: profile for profile in contract_profiles
             }
             enriched_logs = _enrich_decoded_logs_with_profiles(
                 decoded_logs, profiles_by_address
             )
-            if mode_normalized == "tx_investigate":
-                investigation_summary = _summarize_transaction_investigation(
+            payload = {
+                **_base_tx_payload(
+                    chain_name=chain_name,
+                    tx_hash=tx_hash,
+                    receipt=receipt,
+                    transaction=transaction,
+                    log_count=len(logs),
+                ),
+                "events_shown": min(len(enriched_logs), event_limit if is_investigate else max_results),
+                "events": enriched_logs[:max_results] if is_investigate else enriched_logs,
+                "contracts_profiled": contract_profiles,
+                "profiled_at_block": summary_block_identifier,
+            }
+            if is_investigate:
+                payload["events_decoded"] = len(enriched_logs)
+                payload["investigation"] = _summarize_transaction_investigation(
                     transaction,
                     enriched_logs,
                 )
-                return _format_structured_output(
-                    "Transaction investigation",
-                    {
-                        "chain": chain_name,
-                        "transaction_hash": tx_hash,
-                        "status": receipt.get("status"),
-                        "block_number": receipt.get("blockNumber"),
-                        "from": transaction.get("from"),
-                        "to": transaction.get("to"),
-                        "gas_used": receipt.get("gasUsed"),
-                        "log_count": len(logs),
-                        "events_decoded": len(enriched_logs),
-                        "events_shown": min(len(enriched_logs), event_limit),
-                        "investigation": investigation_summary,
-                        "events": enriched_logs[:max_results],
-                        "contracts_profiled": contract_profiles,
-                        "profiled_at_block": summary_block_identifier,
-                    },
-                )
-            return _format_structured_output(
-                "Transaction summary",
-                {
-                    "chain": chain_name,
-                    "transaction_hash": tx_hash,
-                    "status": receipt.get("status"),
-                    "block_number": receipt.get("blockNumber"),
-                    "from": transaction.get("from"),
-                    "to": transaction.get("to"),
-                    "gas_used": receipt.get("gasUsed"),
-                    "log_count": len(logs),
-                    "events_shown": min(len(enriched_logs), max_results),
-                    "events": enriched_logs,
-                    "contracts_profiled": contract_profiles,
-                    "profiled_at_block": summary_block_identifier,
-                },
-            )
+                return _format_structured_output("Transaction investigation", payload)
+            return _format_structured_output("Transaction summary", payload)
 
         if mode_normalized == "logs":
             parsed_topics = _json_loads_or_default(topics_json, [])
             if not isinstance(parsed_topics, list):
                 return "topics_json must be a JSON array."
-            latest_block = await asyncio.to_thread(
-                lambda: web3_instance.eth.block_number
+            latest_block = (
+                await asyncio.to_thread(lambda: web3_instance.eth.block_number)
+                if _is_relative_latest(from_block) or _is_relative_latest(to_block)
+                else None
             )
-            parsed_from_block = _parse_block_identifier_with_latest(
-                from_block,
-                latest_block=latest_block,
-            )
-            parsed_to_block = _parse_block_identifier_with_latest(
-                to_block,
-                latest_block=latest_block,
-            )
+            parsed_from_block = _parse_block_identifier(from_block, latest_block=latest_block)
+            parsed_to_block = _parse_block_identifier(to_block, latest_block=latest_block)
             filter_params: dict[str, Any] = {
-                "fromBlock": (
-                    parsed_from_block
-                    if parsed_from_block is not None
-                    else "latest"
-                ),
-                "toBlock": (
-                    parsed_to_block if parsed_to_block is not None else "latest"
-                ),
+                "fromBlock": parsed_from_block if parsed_from_block is not None else "latest",
+                "toBlock": parsed_to_block if parsed_to_block is not None else "latest",
             }
             if parsed_topics:
                 filter_params["topics"] = parsed_topics
             if address:
                 filter_params["address"] = _checksum_address(address, label="address")
-            logs = await asyncio.to_thread(web3_instance.eth.get_logs, filter_params)
+            logs = list(await asyncio.to_thread(web3_instance.eth.get_logs, filter_params))
             event_abis = _parse_event_abis(event_abis_json)
             decoded_logs = _decode_logs_with_abis(
-                web3_instance, list(logs)[:max_results], event_abis
-            )
-            if not decoded_logs:
-                decoded_logs = [
-                    {
-                        "address": log["address"],
-                        "log_index": log.get("logIndex"),
-                        "transaction_hash": log["transactionHash"].hex(),
-                        "topics": [topic.hex() for topic in log["topics"]],
-                        "data": log["data"],
-                    }
-                    for log in list(logs)[:max_results]
-                ]
+                web3_instance, logs[:max_results], event_abis
+            ) or [_format_raw_log(log) for log in logs[:max_results]]
             return _format_structured_output(
                 "Log query result",
                 {
@@ -752,6 +702,3 @@ async def core_inspect_onchain(
     except Exception as exc:
         logging.error("[CoreTool:inspect_onchain] Error: %s", exc, exc_info=True)
         return f"Error inspecting onchain data: {exc}"
-
-
-# --- Helpers ---

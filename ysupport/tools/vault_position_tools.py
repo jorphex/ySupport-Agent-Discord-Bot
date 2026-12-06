@@ -186,7 +186,7 @@ async def query_active_deposits_logic(
                 text=f"Unsupported chain: {chain}.", found=False, complete=False
             )
     else:
-        chains_to_check = [c for c in web3_instances.keys() if c != "berachain"]
+        chains_to_check = list(web3_instances)
 
     try:
         all_vaults_data = await fetch_kong_vault_catalog()
@@ -366,12 +366,15 @@ async def query_v1_deposits_logic(
             complete=False,
         )
 
-    found_deposits = []
-    incomplete_checks = 0
-    for vault in V1_VAULTS:
-        if token_symbol and token_symbol.lower() not in vault.get("symbol", "").lower():
-            continue
-        try:
+    matching_vaults = [
+        vault
+        for vault in V1_VAULTS
+        if not token_symbol or token_symbol.lower() in vault.get("symbol", "").lower()
+    ]
+    semaphore = asyncio.Semaphore(10)
+
+    async def _check_v1_vault(vault: dict[str, Any]) -> str | None:
+        async with semaphore:
             vault_checksum_addr = Web3.to_checksum_address(vault.get("address"))
             contract = web3_eth.eth.contract(
                 address=vault_checksum_addr, abi=config.ERC20_ABI
@@ -379,29 +382,41 @@ async def query_v1_deposits_logic(
             balance = await asyncio.to_thread(
                 contract.functions.balanceOf(user_checksum_addr).call
             )
+            if balance <= 0:
+                return None
+            decimals = int(vault.get("decimals", 18))
+            display_balance = balance / (10**decimals)
+            etherscan_link = f"https://etherscan.io/address/{vault_checksum_addr}"
+            vault_name = vault.get("name", "Unknown V1 Vault")
+            vault_symbol = vault.get("symbol", "N/A")
+            instruction_verb = (
+                "'withdrawAll'"
+                if vault.get("withdraw_all", False)
+                else "'withdraw' (entering your balance)"
+            )
+            return (
+                f"**Vault:** [{vault_name}]({etherscan_link}) (Symbol: {vault_symbol})\n"
+                f"  Deposit Found: {_format_token_balance(display_balance)} tokens.\n"
+                f"  *Withdrawal:* Go to Etherscan link -> 'Contract' tab -> 'Write Contract' -> Connect Wallet -> Use the {instruction_verb} function."
+            )
 
-            if balance > 0:
-                decimals = int(vault.get("decimals", 18))
-                display_balance = balance / (10**decimals)
-                etherscan_link = f"https://etherscan.io/address/{vault_checksum_addr}"
-                vault_name = vault.get("name", "Unknown V1 Vault")
-                vault_symbol = vault.get("symbol", "N/A")
-                instruction_verb = (
-                    "'withdrawAll'"
-                    if vault.get("withdraw_all", False)
-                    else "'withdraw' (entering your balance)"
-                )
-                instr = (
-                    f"**Vault:** [{vault_name}]({etherscan_link}) (Symbol: {vault_symbol})\n"
-                    f"  Deposit Found: {_format_token_balance(display_balance)} tokens.\n"
-                    f"  *Withdrawal:* Go to Etherscan link -> 'Contract' tab -> 'Write Contract' -> Connect Wallet -> Use the {instruction_verb} function."
-                )
-                found_deposits.append(instr)
-        except Exception as e:
+    found_deposits = []
+    incomplete_checks = 0
+    results = await asyncio.gather(
+        *(_check_v1_vault(vault) for vault in matching_vaults),
+        return_exceptions=True,
+    )
+    for vault, res in zip(matching_vaults, results):
+        if isinstance(res, BaseException):
             incomplete_checks += 1
             logging.error(
-                f"[Logic:query_v1_deposits] Error checking V1 vault {vault.get('address')} for {user_checksum_addr}: {e}"
+                "[Logic:query_v1_deposits] Error checking V1 vault %s for %s: %s",
+                vault.get("address"),
+                user_checksum_addr,
+                res,
             )
+        elif res is not None:
+            found_deposits.append(res)
 
     if found_deposits:
         result_text = (
@@ -583,22 +598,14 @@ async def core_get_withdrawal_instructions(
     )
 
     # --- Step 1: Input Validation & Setup ---
-    resolved_user_address = None
     user_checksum_addr = None
     if user_address_or_ens:
-        resolved_user_address = await asyncio.to_thread(resolve_ens_name, user_address_or_ens)
-        if not resolved_user_address:
+        user_checksum_addr = await asyncio.to_thread(resolve_ens_name, user_address_or_ens)
+        if not user_checksum_addr:
             logging.warning(
-                f"Could not resolve provided user address/ENS: '{user_address_or_ens}'. Proceeding without it."
+                "Could not resolve provided user address/ENS: '%s'. Proceeding without it.",
+                user_address_or_ens,
             )
-        else:
-            try:
-                user_checksum_addr = Web3.to_checksum_address(resolved_user_address)
-            except ValueError:
-                logging.warning(
-                    f"Invalid format for resolved user address: '{resolved_user_address}'. Proceeding without it."
-                )
-                user_checksum_addr = None
 
     chain_lower = chain.lower()
     web3_instance = get_web3_instance(chain_lower)
@@ -689,48 +696,14 @@ async def core_get_withdrawal_instructions(
     vault_name = vault_details_json.get("name", vault_checksum_addr)
     yearn_ui_link = f"https://yearn.fi/vaults/{chain_id}/{vault_checksum_addr}"
 
-    intro_message = (
-        f"Okay, here are instructions for withdrawing from the **{vault_name}** vault (`{vault_checksum_addr}`) on **{chain.capitalize()}** using the block explorer.\n\n"
-        f"You can also try the Yearn website here: {yearn_ui_link}\n\n"
-        f"If using the block explorer:"
-    )
-    instructions = [intro_message]
-    instructions.append(f"1. Go to the vault contract page: {explorer_vault_url}")
-    instructions.append("2. Click the **'Contract'** tab.")
-    write_tab_options = (
-        "'Write Contract as Proxy' (if available, otherwise 'Write Contract')"
-    )
-    instructions.append(f"3. Click the **{write_tab_options}** tab.")
-    instructions.append(
-        f"4. Click the **'Connect to Web3'** button and connect your wallet {f'(`{user_checksum_addr}`)' if user_checksum_addr else '(the one you used to deposit)'}."
-    )
-
-    is_v3 = api_version_str.startswith("3.")
-    is_v2 = api_version_str.startswith("0.")
-
-    if is_v3:
+    if api_version_str.startswith("3."):
         return await _protected_v3_redemption(
             web3_instance, vault_checksum_addr, user_checksum_addr,
             yearn_ui_link, explorer_vault_url,
             shares_raw=shares_raw, receiver_address=receiver_address,
         )
 
-    elif is_v2:
-        if custom_redemption:
-            return unverified_custom
-        logging.info(
-            f"Vault {vault_checksum_addr} identified as V2 (version: {api_version_str}). Generating 'withdraw' (no args) instructions."
-        )
-        instructions.extend(
-            [
-                "5. Find the **'withdraw()'** function that takes **no arguments**.",
-                "   *Important: Do NOT use a 'withdraw' function that asks for '_shares' or an amount.*",
-                "6. Click the **'Write'** button next to that specific 'withdraw()' function.",
-                "7. Confirm the transaction in your wallet.",
-            ]
-        )
-
-    else:
+    if not api_version_str.startswith("0."):
         return json.dumps({
             "status": "not_ready", "vault": vault_checksum_addr,
             "wallet": user_checksum_addr, "yearn_url": yearn_ui_link,
@@ -738,11 +711,30 @@ async def core_get_withdrawal_instructions(
             "reason": "Vault version and protected withdrawal ABI are unverified; no transaction instructions are available. Do not guess a withdraw/redeem overload.",
         })
 
-    instructions.append(
-        "\nOnce the transaction confirms on the blockchain, your funds should be back in your wallet."
-    )
-    final_instructions = "\n".join(instructions)
+    if custom_redemption:
+        return unverified_custom
+
     logging.info(
-        f"Generated V2/V3/Fallback instructions for {vault_checksum_addr}:\n{final_instructions}"
+        "Vault %s identified as V2 (version: %s). Generating 'withdraw' (no args) instructions.",
+        vault_checksum_addr,
+        api_version_str,
     )
+    wallet_note = f"(`{user_checksum_addr}`)" if user_checksum_addr else "(the one you used to deposit)"
+    final_instructions = "\n".join(
+        [
+            f"Okay, here are instructions for withdrawing from the **{vault_name}** vault (`{vault_checksum_addr}`) on **{chain.capitalize()}** using the block explorer.\n\n"
+            f"You can also try the Yearn website here: {yearn_ui_link}\n\n"
+            f"If using the block explorer:",
+            f"1. Go to the vault contract page: {explorer_vault_url}",
+            "2. Click the **'Contract'** tab.",
+            "3. Click the **'Write Contract as Proxy' (if available, otherwise 'Write Contract')** tab.",
+            f"4. Click the **'Connect to Web3'** button and connect your wallet {wallet_note}.",
+            "5. Find the **'withdraw()'** function that takes **no arguments**.",
+            "   *Important: Do NOT use a 'withdraw' function that asks for '_shares' or an amount.*",
+            "6. Click the **'Write'** button next to that specific 'withdraw()' function.",
+            "7. Confirm the transaction in your wallet.",
+            "\nOnce the transaction confirms on the blockchain, your funds should be back in your wallet.",
+        ]
+    )
+    logging.info("Generated V2 instructions for %s:\n%s", vault_checksum_addr, final_instructions)
     return final_instructions

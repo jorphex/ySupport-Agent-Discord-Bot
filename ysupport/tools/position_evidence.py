@@ -7,7 +7,12 @@ import re
 from web3 import Web3
 
 from ysupport import config
-from ysupport.tools.chain_access import get_web3_instance
+from ysupport.tools.chain_access import (
+    ASSET_ABI,
+    checksum_address,
+    get_web3_instance,
+    normalize_tx_hash,
+)
 from ysupport.tools.kong_vaults import fetch_kong_recent_transfers
 
 _TRANSFER = Web3.keccak(text="Transfer(address,address,uint256)")
@@ -16,17 +21,14 @@ _WITHDRAW = Web3.keccak(text="Withdraw(address,address,address,uint256,uint256)"
 
 
 def _address(value):
-    if not isinstance(value, str) or not re.fullmatch(r"0x[0-9a-fA-F]{40}", value):
-        raise ValueError("A valid wallet/token address is required.")
-    return Web3.to_checksum_address(value)
+    return checksum_address(value, error_message="A valid wallet/token address is required.")
 
 
 def _hash(value):
-    if not isinstance(value, str) or not re.fullmatch(r"0x[0-9a-fA-F]{64}", value):
-        raise ValueError(
-            "History transaction hashes must be full transaction identifiers."
-        )
-    return value.lower()
+    return normalize_tx_hash(
+        value,
+        error_message="History transaction hashes must be full transaction identifiers.",
+    )
 
 
 def _transfer(log, *, wallet, token, tx_hash, block):
@@ -251,51 +253,48 @@ async def core_get_wallet_history(
                     raise ValueError(
                         "Receipt block is outside the observed history scope."
                     )
-                movements = [
-                    _transfer(
-                        log, wallet=wallet, token=token, tx_hash=tx_hash, block=block
-                    )
-                    for log in receipt["logs"]
-                ]
-                withdrawals = [
-                    _withdrawal(
-                        log, wallet=wallet, token=token, tx_hash=tx_hash, block=block
-                    )
-                    for log in receipt["logs"]
-                ]
+                movements = []
+                withdrawals = []
                 payouts = []
                 for log in receipt["logs"]:
                     if str(log.get("address", "")).lower() == token.lower():
-                        continue
-                    payout = _transfer(
-                        log,
-                        wallet=wallet,
-                        token=_address(log.get("address")),
-                        tx_hash=tx_hash,
-                        block=block,
-                    )
-                    if (
-                        payout is not None
-                        and payout["from"] == token
-                        and payout["to"] == wallet
-                    ):
-                        payouts.append(payout)
+                        movement = _transfer(
+                            log, wallet=wallet, token=token, tx_hash=tx_hash, block=block
+                        )
+                        if movement is not None:
+                            movements.append(movement)
+                        withdrawal = _withdrawal(
+                            log, wallet=wallet, token=token, tx_hash=tx_hash, block=block
+                        )
+                        if withdrawal is not None:
+                            withdrawals.append(withdrawal)
+                    else:
+                        payout = _transfer(
+                            log,
+                            wallet=wallet,
+                            token=_address(log.get("address")),
+                            tx_hash=tx_hash,
+                            block=block,
+                        )
+                        if (
+                            payout is not None
+                            and payout["from"] == token
+                            and payout["to"] == wallet
+                        ):
+                            payouts.append(payout)
                 transaction = {"transaction_hash": tx_hash, "block_number": block, "status": "success"}
-                if verify_payout and payouts and any(row and row["receiver"] == wallet and int(row["assets_raw"]) > 0
+                if verify_payout and payouts and any(row["receiver"] == wallet and int(row["assets_raw"]) > 0
                                    for row in withdrawals):
                     try:
-                        contract = web3.eth.contract(address=token, abi=[{
-                            "type": "function", "name": "asset", "stateMutability": "view",
-                            "inputs": [], "outputs": [{"name": "", "type": "address"}],
-                        }])
+                        contract = web3.eth.contract(address=token, abi=[ASSET_ABI])
                         asset = await asyncio.to_thread(contract.functions.asset().call, block_identifier=block)
                         transaction["underlying_asset"] = _address(asset)
                     except Exception:
                         # The receipt facts are still useful without a verified underlying asset.
                         pass
                 return (
-                    [row for row in movements if row is not None],
-                    [row for row in withdrawals if row is not None],
+                    movements,
+                    withdrawals,
                     payouts,
                     transaction,
                     None,

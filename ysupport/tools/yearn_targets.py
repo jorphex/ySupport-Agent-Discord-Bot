@@ -1,21 +1,24 @@
 from dataclasses import dataclass
 import logging
 import re
-from time import monotonic
 from typing import Any, Literal
 
 from web3 import Web3
 
 from ysupport import config
-from ysupport.tools.chain_access import get_web3_instance, inspect_contract_profile, normalize_chain
+from ysupport.tools.chain_access import (
+    get_web3_instance,
+    inspect_contract_profile,
+    normalize_chain,
+    safe_checksum_address as _safe_checksum_address,
+)
 from ysupport.tools.kong_vaults import fetch_kong_address_catalog
 
 
 LOGGER = logging.getLogger(__name__)
 
-_KONG_ADDRESS_CACHE_TTL_SECONDS = 300.0
 _KONG_ADDRESS_INDEX_CACHE: dict[str, Any] = {
-    "fetched_at": 0.0,
+    "catalog_ref": None,
     "address_index": None,
 }
 
@@ -39,12 +42,6 @@ class ResolvedYearnAddressTarget:
     vault_label: str | None = None
     contract_profile_kind: str | None = None
     is_contract: bool | None = None
-
-
-def _safe_checksum_address(value: str | None) -> str | None:
-    if not value or not Web3.is_address(value):
-        return None
-    return Web3.to_checksum_address(value)
 
 
 def _describe_vault_entry(vault_data: dict[str, Any]) -> str:
@@ -137,14 +134,13 @@ def _build_kong_address_index(
 
 
 async def _get_kong_address_index() -> dict[str, list[dict[str, Any]]]:
-    cache_age = monotonic() - float(_KONG_ADDRESS_INDEX_CACHE["fetched_at"] or 0.0)
-    cached_index = _KONG_ADDRESS_INDEX_CACHE.get("address_index")
-    if isinstance(cached_index, dict) and cache_age < _KONG_ADDRESS_CACHE_TTL_SECONDS:
-        return cached_index
     catalog = await fetch_kong_address_catalog()
+    cached_index = _KONG_ADDRESS_INDEX_CACHE.get("address_index")
+    if isinstance(cached_index, dict) and _KONG_ADDRESS_INDEX_CACHE.get("catalog_ref") is catalog:
+        return cached_index
     address_index = _build_kong_address_index(catalog)
+    _KONG_ADDRESS_INDEX_CACHE["catalog_ref"] = catalog
     _KONG_ADDRESS_INDEX_CACHE["address_index"] = address_index
-    _KONG_ADDRESS_INDEX_CACHE["fetched_at"] = monotonic()
     return address_index
 
 

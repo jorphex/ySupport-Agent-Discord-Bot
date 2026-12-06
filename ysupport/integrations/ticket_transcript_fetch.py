@@ -106,39 +106,35 @@ def _speaker_role(message: TranscriptMessage, *, ticket_user_key: str | None) ->
     return "human_contributor"
 
 
-def _collect_speaker_summary(messages: list[TranscriptMessage], *, ticket_user_key: str | None) -> list[str]:
-    speakers_by_role: dict[str, list[str]] = {
-        "ticket_user": [],
-        "support_bot": [],
-        "human_contributor": [],
-        "other_bot": [],
-    }
-    seen_names_by_role: dict[str, set[str]] = {role: set() for role in speakers_by_role}
+def _find_ticket_user_key(messages: list[TranscriptMessage]) -> str | None:
+    return next(
+        (_normalize_speaker_key(message) for message in messages if not message.author_is_bot),
+        None,
+    )
 
+
+def _collect_speaker_summary(messages: list[TranscriptMessage], *, ticket_user_key: str | None) -> list[str]:
+    speakers_by_role: dict[str, dict[str, str]] = {
+        "ticket_user": {},
+        "support_bot": {},
+        "human_contributor": {},
+        "other_bot": {},
+    }
     for message in messages:
         role = _speaker_role(message, ticket_user_key=ticket_user_key)
         speaker_name = message.author_name.strip() or "unknown"
-        normalized_name = speaker_name.lower()
-        if normalized_name in seen_names_by_role[role]:
-            continue
-        seen_names_by_role[role].add(normalized_name)
-        speakers_by_role[role].append(speaker_name)
+        speakers_by_role[role].setdefault(speaker_name.lower(), speaker_name)
 
     lines = ["Speakers:"]
-    for role in ("ticket_user", "support_bot", "human_contributor", "other_bot"):
-        names = speakers_by_role[role]
-        if not names:
-            continue
-        lines.append(f"- {role}: {', '.join(names)}")
+    for role, names in speakers_by_role.items():
+        if names:
+            lines.append(f"- {role}: {', '.join(names.values())}")
     return lines
 
 
 def render_transcript(messages: Iterable[TranscriptMessage]) -> str:
     message_list = list(messages)
-    ticket_user_key = next(
-        (_normalize_speaker_key(message) for message in message_list if not message.author_is_bot),
-        None,
-    )
+    ticket_user_key = _find_ticket_user_key(message_list)
     rendered_lines: list[str] = []
     if message_list:
         rendered_lines.extend(_collect_speaker_summary(message_list, ticket_user_key=ticket_user_key))
@@ -189,6 +185,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.as_json:
+        ticket_user_key = _find_ticket_user_key(normalized_messages)
         payload = {
             "channel_id": channel_id,
             "channel_name": channel_metadata.name,
@@ -200,17 +197,7 @@ def main(argv: list[str] | None = None) -> int:
                     "author_id": message.author_id,
                     "author_name": message.author_name,
                     "author_is_bot": message.author_is_bot,
-                    "speaker_role": _speaker_role(
-                        message,
-                        ticket_user_key=next(
-                            (
-                                _normalize_speaker_key(candidate)
-                                for candidate in normalized_messages
-                                if not candidate.author_is_bot
-                            ),
-                            None,
-                        ),
-                    ),
+                    "speaker_role": _speaker_role(message, ticket_user_key=ticket_user_key),
                     "content": message.content,
                     "attachments": list(message.attachments),
                 }

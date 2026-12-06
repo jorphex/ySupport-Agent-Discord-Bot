@@ -159,12 +159,9 @@ async def search_vaults(
     yBOLD's derived display APY reports its input sources separately. Catalog age belongs to the generation
     used by this call. Null metrics and unavailable details are unresolved.
     """
-    chain_arg = chain if chain else None
-    sort_arg = sort_by if sort_by else None
-    
     try:
         return await vault_search_tools.core_search_vaults(
-            query, chain_arg, sort_arg, limit=limit, offset=offset, include_details=include_details,
+            query, chain or None, sort_by or None, limit=limit, offset=offset, include_details=include_details,
         )
     except Exception as e:
         logging.error(f"Error in search_vaults: {e}")
@@ -700,8 +697,4 @@ async def support_dashboard_flex(
 
 
 if __name__ == "__main__":
-    transport = os.getenv("MCP_TRANSPORT", "sse")
-    try:
-        mcp.run(transport=transport)
-    except TypeError:
-        mcp.run(transport=transport)
+    mcp.run(transport=os.getenv("MCP_TRANSPORT", "sse"))

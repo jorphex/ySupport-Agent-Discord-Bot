@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import logging
 import json
+import re
 import threading
 import time
 from typing import Any, Optional
@@ -16,6 +17,31 @@ LOGGER = logging.getLogger(__name__)
 
 WEB3_INSTANCES: dict[str, Web3] = {}
 _WEB3_BOOTSTRAPPED = False
+_HEX40_RE = re.compile(r"0x[0-9a-fA-F]{40}")
+_HEX64_RE = re.compile(r"0x[0-9a-fA-F]{64}")
+
+SYMBOL_ABI = {"type": "function", "name": "symbol", "stateMutability": "view", "inputs": [], "outputs": [{"name": "", "type": "string"}]}
+NAME_ABI = {"type": "function", "name": "name", "stateMutability": "view", "inputs": [], "outputs": [{"name": "", "type": "string"}]}
+DECIMALS_ABI = {"type": "function", "name": "decimals", "stateMutability": "view", "inputs": [], "outputs": [{"name": "", "type": "uint8"}]}
+ASSET_ABI = {"type": "function", "name": "asset", "stateMutability": "view", "inputs": [], "outputs": [{"name": "", "type": "address"}]}
+
+
+def checksum_address(value: Any, *, error_message: str = "A valid Ethereum address is required.") -> str:
+    if not isinstance(value, str) or not _HEX40_RE.fullmatch(value.strip()):
+        raise ValueError(error_message)
+    return Web3.to_checksum_address(value.strip())
+
+
+def safe_checksum_address(value: str | None) -> str | None:
+    if not value or not Web3.is_address(value):
+        return None
+    return Web3.to_checksum_address(value)
+
+
+def normalize_tx_hash(value: Any, *, error_message: str = "Invalid transaction hash.") -> str:
+    if not isinstance(value, str) or not _HEX64_RE.fullmatch(value.strip()):
+        raise ValueError(error_message)
+    return value.strip().lower()
 
 
 class RpcReadBudget:
@@ -151,15 +177,13 @@ def resolve_ens_name(name: str) -> Optional[str]:
 
     address_to_check = name.strip()
     if ":" in address_to_check:
-        parts = address_to_check.split(":", 1)
-        if len(parts) == 2:
-            prefix, potential_address = parts
-            LOGGER.info(
-                "Detected prefixed address. Prefix: '%s', Address part: '%s'",
-                prefix,
-                potential_address,
-            )
-            address_to_check = potential_address.strip()
+        prefix, potential_address = address_to_check.split(":", 1)
+        LOGGER.info(
+            "Detected prefixed address. Prefix: '%s', Address part: '%s'",
+            prefix,
+            potential_address,
+        )
+        address_to_check = potential_address.strip()
 
     if Web3.is_address(address_to_check):
         try:
@@ -233,75 +257,37 @@ async def inspect_contract_profile(
         profile["kind"] = "eoa_or_missing_code"
         return profile
 
-    symbol_abi = {
-        "type": "function",
-        "name": "symbol",
-        "stateMutability": "view",
-        "inputs": [],
-        "outputs": [{"name": "", "type": "string"}],
-    }
-    name_abi = {
-        "type": "function",
-        "name": "name",
-        "stateMutability": "view",
-        "inputs": [],
-        "outputs": [{"name": "", "type": "string"}],
-    }
-    decimals_abi = {
-        "type": "function",
-        "name": "decimals",
-        "stateMutability": "view",
-        "inputs": [],
-        "outputs": [{"name": "", "type": "uint8"}],
-    }
-    asset_abi = {
-        "type": "function",
-        "name": "asset",
-        "stateMutability": "view",
-        "inputs": [],
-        "outputs": [{"name": "", "type": "address"}],
-    }
-    for field_name, abi in (
-        ("symbol", symbol_abi),
-        ("name", name_abi),
-        ("decimals", decimals_abi),
-    ):
-        try:
-            profile[field_name] = await _call_optional_contract_function(
-                web3_instance,
-                checksum_address,
-                abi,
-                block_identifier=block_identifier,
+    results = await asyncio.gather(
+        *(
+            _call_optional_contract_function(
+                web3_instance, checksum_address, abi, block_identifier=block_identifier
             )
-        except Exception:
-            continue
+            for abi in (SYMBOL_ABI, NAME_ABI, DECIMALS_ABI, ASSET_ABI)
+        ),
+        return_exceptions=True,
+    )
+    for field_name, value in zip(("symbol", "name", "decimals"), results[:3]):
+        if not isinstance(value, BaseException):
+            profile[field_name] = value
 
-    try:
-        asset_address = await _call_optional_contract_function(
-            web3_instance,
-            checksum_address,
-            asset_abi,
-            block_identifier=block_identifier,
+    asset_result = results[3]
+    if not isinstance(asset_result, BaseException) and Web3.is_address(asset_result):
+        checksum_asset = Web3.to_checksum_address(asset_result)
+        profile["asset"] = checksum_asset
+        profile["kind"] = "erc4626_like"
+        asset_meta = await asyncio.gather(
+            *(
+                _call_optional_contract_function(
+                    web3_instance, checksum_asset, abi, block_identifier=block_identifier
+                )
+                for abi in (SYMBOL_ABI, DECIMALS_ABI)
+            ),
+            return_exceptions=True,
         )
-        if Web3.is_address(asset_address):
-            checksum_asset = Web3.to_checksum_address(asset_address)
-            profile["asset"] = checksum_asset
-            profile["kind"] = "erc4626_like"
-            for asset_field, abi in (
-                ("asset_symbol", symbol_abi),
-                ("asset_decimals", decimals_abi),
-            ):
-                try:
-                    profile[asset_field] = await _call_optional_contract_function(
-                        web3_instance,
-                        checksum_asset,
-                        abi,
-                        block_identifier=block_identifier,
-                    )
-                except Exception:
-                    continue
-    except Exception:
-        if profile["symbol"] is not None or profile["decimals"] is not None:
-            profile["kind"] = "erc20_like"
+        for asset_field, value in zip(("asset_symbol", "asset_decimals"), asset_meta):
+            if not isinstance(value, BaseException):
+                profile[asset_field] = value
+    elif profile["symbol"] is not None or profile["decimals"] is not None:
+        profile["kind"] = "erc20_like"
 
     return profile

@@ -32,14 +32,9 @@ class TelegramSentMessage:
     message_text: str = ""
 
 
+_VAGUE_TEAM_WORDS = {"ok", "okay", "noted", "thanks", "seen"}
 _VAGUE_TEAM_REPLIES = {
-    "ok",
-    "okay",
-    "noted",
-    "noted thanks",
-    "thanks",
     "thank you",
-    "seen",
     "ack",
     "acknowledged",
     "check later",
@@ -73,24 +68,17 @@ def strip_handoff_placeholder(text: str | None) -> str:
     if not text:
         return ""
     stripped = text.replace(config.HUMAN_HANDOFF_TAG_PLACEHOLDER, " ")
-    lines = stripped.splitlines()
-    cleaned_lines: list[str] = []
-    for line in lines:
-        cleaned = re.sub(r"[ \t]+", " ", line).strip()
-        cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
-        cleaned_lines.append(cleaned)
-
     collapsed: list[str] = []
     previous_blank = False
-    for line in cleaned_lines:
-        if not line:
+    for line in stripped.splitlines():
+        cleaned = re.sub(r"\s+([,.;:!?])", r"\1", re.sub(r"[ \t]+", " ", line).strip())
+        if not cleaned:
             if not previous_blank:
                 collapsed.append("")
             previous_blank = True
-            continue
-        collapsed.append(line)
-        previous_blank = False
-
+        else:
+            collapsed.append(cleaned)
+            previous_blank = False
     return "\n".join(collapsed).strip()
 
 
@@ -190,12 +178,19 @@ def build_dismissed_handoff_notice(original_notice: str) -> str:
     )
 
 
-def _replace_handoff_footer(original_notice: str, replacement: str) -> str:
+def replace_handoff_footer(original_notice: str, replacement: str) -> str:
     lines = original_notice.splitlines()
     if lines and lines[-1].strip() in {_REPLY_ENABLED_FOOTER, _PUBLIC_REPLY_ENABLED_FOOTER}:
         lines[-1] = replacement
         return "\n".join(lines)
     return f"{original_notice}\n\n{replacement}"
+
+
+_replace_handoff_footer = replace_handoff_footer
+
+
+def _telegram_disabled_in_tests() -> bool:
+    return "unittest" in sys.modules and os.getenv("YSUPPORT_ALLOW_TEST_TELEGRAM") != "1"
 
 
 async def send_handoff_notice(
@@ -298,7 +293,7 @@ async def send_telegram_message(
     reply_to_message_id: int | None = None,
     reply_markup: dict[str, Any] | None = None,
 ) -> TelegramSentMessage | None:
-    if "unittest" in sys.modules and os.getenv("YSUPPORT_ALLOW_TEST_TELEGRAM") != "1":
+    if _telegram_disabled_in_tests():
         return None
     if not config.TELEGRAM_BOT_TOKEN or not chat_id:
         return None
@@ -341,7 +336,7 @@ async def edit_handoff_notice(
     dismiss_enabled: bool = False,
     missing_ok: bool = False,
 ) -> bool:
-    if "unittest" in sys.modules and os.getenv("YSUPPORT_ALLOW_TEST_TELEGRAM") != "1":
+    if _telegram_disabled_in_tests():
         return False
     payload = {
         "chat_id": chat_id,
@@ -366,7 +361,7 @@ async def answer_telegram_callback_query(
     callback_query_id: str,
     message_text: str,
 ) -> bool:
-    if "unittest" in sys.modules and os.getenv("YSUPPORT_ALLOW_TEST_TELEGRAM") != "1":
+    if _telegram_disabled_in_tests():
         return False
     payload = {
         "callback_query_id": callback_query_id,
@@ -385,7 +380,7 @@ async def delete_telegram_message(
     chat_id: str,
     message_id: int,
 ) -> bool:
-    if "unittest" in sys.modules and os.getenv("YSUPPORT_ALLOW_TEST_TELEGRAM") != "1":
+    if _telegram_disabled_in_tests():
         return False
     payload = {
         "chat_id": chat_id,
@@ -518,7 +513,7 @@ def is_substantive_team_reply(text: str | None) -> bool:
     if normalized in _VAGUE_TEAM_REPLIES:
         return False
     words = normalized.split()
-    if len(words) <= 2 and all(word in {"ok", "okay", "noted", "thanks", "seen"} for word in words):
+    if len(words) <= 2 and all(word in _VAGUE_TEAM_WORDS for word in words):
         return False
     return True
 

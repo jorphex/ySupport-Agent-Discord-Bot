@@ -100,11 +100,7 @@ DISCORD_FATAL_STARTUP_BACKOFF_SECONDS = _env_float(
     "DISCORD_FATAL_STARTUP_BACKOFF_SECONDS",
     900.0,
 )
-PUBLIC_TRIGGER_USER_IDS = set(
-    v.strip()
-    for v in os.getenv("PUBLIC_TRIGGER_USER_IDS", "").split(",")
-    if v.strip()
-)
+PUBLIC_TRIGGER_USER_IDS = set(_env_csv("PUBLIC_TRIGGER_USER_IDS"))
 YEARN_TICKET_CATEGORY_ID = _env_int("YEARN_TICKET_CATEGORY_ID")
 YEARN_PUBLIC_TRIGGER_CHAR = os.getenv("YEARN_PUBLIC_TRIGGER_CHAR")
 HUMAN_HANDOFF_TAG_PLACEHOLDER = os.getenv("HUMAN_HANDOFF_TAG_PLACEHOLDER", "{HUMAN_HANDOFF_TAG_PLACEHOLDER}",
@@ -241,16 +237,8 @@ TICKET_EXECUTION_SHADOW_ARTIFACT_DIR = os.getenv(
     "TICKET_EXECUTION_SHADOW_ARTIFACT_DIR",
     "",
 ).strip()
-TICKET_EXECUTION_CANARY_CHANNEL_IDS = {
-    value.strip()
-    for value in os.getenv("TICKET_EXECUTION_CANARY_CHANNEL_IDS", "").split(",")
-    if value.strip()
-}
-TICKET_EXECUTION_CANARY_INTENTS = {
-    value.strip()
-    for value in os.getenv("TICKET_EXECUTION_CANARY_INTENTS", "").split(",")
-    if value.strip()
-}
+TICKET_EXECUTION_CANARY_CHANNEL_IDS = set(_env_csv("TICKET_EXECUTION_CANARY_CHANNEL_IDS"))
+TICKET_EXECUTION_CANARY_INTENTS = set(_env_csv("TICKET_EXECUTION_CANARY_INTENTS"))
 SUPPORT_DASHBOARD_BASE_URL = os.getenv(
     "SUPPORT_DASHBOARD_BASE_URL",
     "",
@@ -295,8 +283,7 @@ def ticket_execution_runtime_summary() -> str:
             f"{TICKET_EXECUTION_CODEX_REASONING_EFFORT or 'default'}"
         )
         parts.append(f"codex_concurrency={TICKET_EXECUTION_MAX_CONCURRENT_TURNS}")
-    if TICKET_EXECUTION_STATE_ROOT:
-        parts.append(f"state_root={TICKET_EXECUTION_STATE_ROOT}")
+    parts.append(f"state_root={TICKET_EXECUTION_STATE_ROOT}")
     if TICKET_EXECUTION_CODEX_HOME:
         parts.append(f"codex_home={TICKET_EXECUTION_CODEX_HOME}")
     if TICKET_EXECUTION_CODEX_SESSION_DIR:
@@ -384,40 +371,27 @@ REPO_CONTEXT_TOP_K = _env_int("REPO_CONTEXT_TOP_K", 6)
 REPO_CONTEXT_MAX_SNIPPET_CHARS = _env_int("REPO_CONTEXT_MAX_SNIPPET_CHARS", 1800)
 REPO_CONTEXT_MAX_AGE_HOURS = _env_int("REPO_CONTEXT_MAX_AGE_HOURS", 168)
 REPO_CONTEXT_REQUIRE_FRESH = _env_bool("REPO_CONTEXT_REQUIRE_FRESH", default=True)
-REPO_CONTEXT_MAX_SEARCH_CALLS_PER_RUN = _env_int(
-    "REPO_CONTEXT_MAX_SEARCH_CALLS_PER_RUN",
-    8,
-)
-REPO_CONTEXT_MAX_SEARCHES_WITHOUT_FETCH = _env_int(
-    "REPO_CONTEXT_MAX_SEARCHES_WITHOUT_FETCH",
-    4,
-)
 
 # --- Web3 & Chains ---
+_RPC_CHAIN_SPECS = (
+    ("ethereum", "ETHEREUM_RPC_URL", "eth-mainnet"),
+    ("base", "BASE_RPC_URL", "base-mainnet"),
+    ("polygon", "POLYGON_RPC_URL", "polygon-mainnet"),
+    ("arbitrum", "ARBITRUM_RPC_URL", "arb-mainnet"),
+    ("optimism", "OPTIMISM_RPC_URL", "opt-mainnet"),
+    ("sonic", "SONIC_RPC_URL", "sonic-mainnet"),
+    ("katana", "KATANA_RPC_URL", "katana-mainnet"),
+)
+
+
 def _alchemy_rpc_url(network_slug: str) -> str:
-    if not ALCHEMY_KEY:
-        return ""
-    return f"https://{network_slug}.g.alchemy.com/v2/{ALCHEMY_KEY}"
+    return f"https://{network_slug}.g.alchemy.com/v2/{ALCHEMY_KEY}" if ALCHEMY_KEY else ""
 
 
-def build_rpc_urls(env: dict[str, str] | None = None) -> dict[str, str]:
-    env_map = env if env is not None else os.environ
-
-    def _read(name: str, fallback: str = "") -> str:
-        return env_map.get(name, fallback).strip()
-
-    return {
-        "ethereum": _read("ETHEREUM_RPC_URL", _alchemy_rpc_url("eth-mainnet")),
-        "base": _read("BASE_RPC_URL", _alchemy_rpc_url("base-mainnet")),
-        "polygon": _read("POLYGON_RPC_URL", _alchemy_rpc_url("polygon-mainnet")),
-        "arbitrum": _read("ARBITRUM_RPC_URL", _alchemy_rpc_url("arb-mainnet")),
-        "optimism": _read("OPTIMISM_RPC_URL", _alchemy_rpc_url("opt-mainnet")),
-        "sonic": _read("SONIC_RPC_URL", _alchemy_rpc_url("sonic-mainnet")),
-        "katana": _read("KATANA_RPC_URL", _alchemy_rpc_url("katana-mainnet")),
-    }
-
-
-RPC_URLS = build_rpc_urls()
+RPC_URLS = {
+    chain: os.getenv(env_var, _alchemy_rpc_url(slug)).strip()
+    for chain, env_var, slug in _RPC_CHAIN_SPECS
+}
 
 CHAIN_NAME_TO_ID = {
     "ethereum": 1, "base": 8453, "polygon": 137,

@@ -63,7 +63,7 @@ def _format_http_error(exc: error.HTTPError, *, url: str) -> DiscordApiError:
     return DiscordApiError(message, url=url, status_code=exc.code)
 
 
-def _discord_request_json(url: str) -> Any:
+def discord_get_json(url: str) -> Any:
     _validate_discord_api_url(url)
     if not config.DISCORD_BOT_TOKEN:
         raise ValueError("DISCORD_BOT_TOKEN is required for Discord API access.")
@@ -95,7 +95,3 @@ def _discord_request_json(url: str) -> Any:
                 f"Discord API request failed: {exc.reason}",
                 url=url,
             ) from exc
-
-
-def discord_get_json(url: str) -> Any:
-    return _discord_request_json(url)
