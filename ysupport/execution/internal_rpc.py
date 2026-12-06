@@ -220,25 +220,14 @@ class InternalRpcServer:
                 raise ValueError("Log reads require a contract address.")
         if operation == "check_all_deposits" and not isinstance(args["user_address_or_ens"], str):
             raise ValueError("Position scans require a wallet address or ENS name.")
-        for name in ["tx_hash", "address", "to_address", "vault_address", "wallet_address", "token_address", "receiver_address"]:
+        for name in ("tx_hash", "address", "to_address", "vault_address", "wallet_address", "token_address", "receiver_address"):
             if args.get(name) is not None:
-                length = 64 if name == "tx_hash" else 40
-                if not isinstance(args[name], str) or not re.fullmatch(r"0x[0-9a-fA-F]{" + str(length) + "}", args[name]):
+                pattern = _HEX64_RE if name == "tx_hash" else _HEX40_RE
+                if not isinstance(args[name], str) or not pattern.fullmatch(args[name]):
                     raise ValueError("Invalid internal read identifier.")
         if "max_results" in args and (type(args["max_results"]) is not int or not 1 <= args["max_results"] <= 25):
             raise ValueError("Internal read result limit must be between 1 and 25.")
-        if operation == "inspect_onchain":
-            from ysupport.tools.onchain_tools import core_inspect_onchain as helper
-        elif operation == "check_all_deposits":
-            from ysupport.tools.vault_position_tools import core_check_all_deposits as helper
-        elif operation == "read_contracts":
-            from ysupport.tools.onchain_tools import core_read_contracts as helper
-        elif operation == "get_wallet_history":
-            from ysupport.tools.position_evidence import core_get_wallet_history as helper
-        elif operation == "read_chain_state":
-            from ysupport.tools.chain_access import core_read_chain_state as helper
-        else:
-            from ysupport.tools.vault_position_tools import core_get_withdrawal_instructions as helper
+        helper = _load_rpc_helper(operation)
         inspect.signature(helper).bind(**args)
         self.reads.append(operation)
         if operation == "get_wallet_history":
@@ -256,6 +245,25 @@ class InternalRpcServer:
             if value and (key.endswith("_RPC_URL") or key == "ALCHEMY_KEY"):
                 text = text.replace(value, "[internal provider]")
         return text
+
+
+_HEX40_RE = re.compile(r"0x[0-9a-fA-F]{40}")
+_HEX64_RE = re.compile(r"0x[0-9a-fA-F]{64}")
+_OPERATION_HELPERS = {
+    "inspect_onchain": ("ysupport.tools.onchain_tools", "core_inspect_onchain"),
+    "check_all_deposits": ("ysupport.tools.vault_position_tools", "core_check_all_deposits"),
+    "read_contracts": ("ysupport.tools.onchain_tools", "core_read_contracts"),
+    "get_wallet_history": ("ysupport.tools.position_evidence", "core_get_wallet_history"),
+    "read_chain_state": ("ysupport.tools.chain_access", "core_read_chain_state"),
+    "get_withdrawal_instructions": ("ysupport.tools.vault_position_tools", "core_get_withdrawal_instructions"),
+}
+
+
+def _load_rpc_helper(operation: str):
+    import importlib
+
+    module_name, attr_name = _OPERATION_HELPERS[operation]
+    return getattr(importlib.import_module(module_name), attr_name)
 
 
 def main():

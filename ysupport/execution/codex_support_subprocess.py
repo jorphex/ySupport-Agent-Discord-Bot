@@ -5,14 +5,14 @@ from dataclasses import dataclass
 import io
 import json
 import logging
-import os
 from pathlib import Path
-import signal
 import time
 from typing import Awaitable, Callable, Sequence
 
+from ysupport.execution.codex_support_sessions import SESSION_UUID_RE
 from ysupport.execution.subprocess_utils import (
     create_isolated_subprocess,
+    terminate_subprocess,
     write_execution_artifacts,
 )
 
@@ -31,6 +31,7 @@ _USAGE_FIELDS = (
 @dataclass
 class CodexSupportExecutionOutput:
     final_response_text: str
+    session_id: str | None = None
 
 
 async def run_codex_support_json_subprocess(
@@ -63,6 +64,7 @@ async def run_codex_support_json_subprocess(
     stderr_truncated = False
     saw_stdout = False
     final_response_text: str | None = None
+    session_id: str | None = None
     usage: dict[str, int] | None = None
     first_item_at: float | None = None
 
@@ -78,13 +80,13 @@ async def run_codex_support_json_subprocess(
             return
 
     async def read_stdout() -> None:
-        nonlocal final_response_text, first_item_at, saw_stdout
+        nonlocal final_response_text, first_item_at, saw_stdout, session_id
         nonlocal stdout_capture_chars, stdout_truncated, usage
         if process.stdout is None:
             return
 
         async def handle_line(line: bytes) -> None:
-            nonlocal final_response_text, first_item_at, saw_stdout
+            nonlocal final_response_text, first_item_at, saw_stdout, session_id
             nonlocal stdout_capture_chars, stdout_truncated, usage
             text = line.decode("utf-8", errors="replace").rstrip("\r")
             if not text:
@@ -104,6 +106,10 @@ async def run_codex_support_json_subprocess(
             event = parse_json_event(text)
             if event is None:
                 return
+            if session_id is None and event.get("type") == "thread.started":
+                thread_id = event.get("thread_id")
+                if isinstance(thread_id, str) and SESSION_UUID_RE.fullmatch(thread_id):
+                    session_id = thread_id
             if first_item_at is None and event.get("type") in {
                 "item.started",
                 "item.completed",
@@ -177,7 +183,7 @@ async def run_codex_support_json_subprocess(
     try:
         await asyncio.wait_for(execution_future, timeout=timeout_seconds)
     except asyncio.TimeoutError as exc:
-        await _terminate_streamed_subprocess(process, process_group_id)
+        await terminate_subprocess(process, process_group_id)
         total_ms = _elapsed_ms(started_at, time.monotonic())
         first_item_ms = _first_item_ms(started_at, first_item_at)
         metrics = _execution_metrics(
@@ -202,11 +208,8 @@ async def run_codex_support_json_subprocess(
             },
         )
         raise RuntimeError(timeout_message) from exc
-    except asyncio.CancelledError:
-        await _terminate_streamed_subprocess(process, process_group_id)
-        raise
-    except Exception:
-        await _terminate_streamed_subprocess(process, process_group_id)
+    except BaseException:
+        await terminate_subprocess(process, process_group_id)
         raise
     finally:
         for task in execution_tasks:
@@ -258,25 +261,10 @@ async def run_codex_support_json_subprocess(
         )
     if len(final_response_text) > max_output_chars:
         raise RuntimeError(oversized_stdout_message)
-    return CodexSupportExecutionOutput(final_response_text=final_response_text)
-
-
-def parse_codex_support_execution_output(
-    stdout_text: str,
-) -> CodexSupportExecutionOutput:
-    final_response_text: str | None = None
-    for line in stdout_text.splitlines():
-        event = parse_json_event(line)
-        if event is None:
-            continue
-        response_text = final_response_from_codex_event(event)
-        if response_text:
-            final_response_text = response_text
-    if final_response_text is None:
-        raise RuntimeError(
-            "Codex support execution returned JSON events without a final agent message."
-        )
-    return CodexSupportExecutionOutput(final_response_text=final_response_text)
+    return CodexSupportExecutionOutput(
+        final_response_text=final_response_text,
+        session_id=session_id,
+    )
 
 
 def _usage_from_codex_event(event: dict[str, object]) -> dict[str, int] | None:
@@ -432,19 +420,3 @@ def _append_bounded_text(
     captured = text[:remaining]
     capture.write(captured)
     return captured_chars + len(captured)
-
-
-async def _terminate_streamed_subprocess(
-    process: asyncio.subprocess.Process,
-    process_group_id: int | None,
-) -> None:
-    try:
-        if os.name == "nt":
-            if process.returncode is None:
-                process.kill()
-        elif process_group_id is not None:
-            os.killpg(process_group_id, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    finally:
-        await process.wait()

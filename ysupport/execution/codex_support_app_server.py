@@ -10,6 +10,7 @@ from time import monotonic
 from ysupport.execution.codex_support_contract import CODEX_SUPPORT_RESULT_SCHEMA, SupportTurnRequest
 from ysupport.execution.subprocess_utils import (
     create_isolated_subprocess,
+    terminate_subprocess,
     write_execution_artifacts,
 )
 from ysupport.execution.codex_support_attachments import (
@@ -18,7 +19,6 @@ from ysupport.execution.codex_support_attachments import (
 )
 from ysupport.execution.codex_support_subprocess import (
     CodexSupportExecutionOutput,
-    _terminate_streamed_subprocess,
     _execution_metrics,
     _log_execution_metrics,
     progress_update_from_codex_event,
@@ -355,7 +355,10 @@ async def run_codex_support_app_server(
             raise RuntimeError(
                 "Codex app-server returned empty or oversized support output."
             )
-        return CodexSupportExecutionOutput(final_response_text=final_text)
+        return CodexSupportExecutionOutput(
+            final_response_text=final_text,
+            session_id=thread_id,
+        )
 
     try:
         reader = asyncio.create_task(read_stdout())
@@ -402,7 +405,7 @@ async def run_codex_support_app_server(
                 for stream in (process.stdout, process.stderr)
             ]
             process.stdin.close()
-            await _terminate_streamed_subprocess(process, group_id)
+            await terminate_subprocess(process, group_id)
             try:
                 await process.stdin.wait_closed()
             except (BrokenPipeError, ConnectionResetError):

@@ -45,13 +45,11 @@ _OPTIONAL_HANDOFF_SENTENCE_PATTERNS = (
     "strategist can review",
     "team can review",
 )
-_OPTIONAL_HANDOFF_CLAUSE_PATTERNS = (
-    r",?\s*so this should get a human ops review\.?$",
-    r",?\s*so this should get an ops review\.?$",
-    r",?\s*so this should get a human review\.?$",
-    r",?\s*so this should get operator review\.?$",
-    r",?\s*so this should get a human operator review\.?$",
+_OPTIONAL_HANDOFF_CLAUSE_RE = re.compile(
+    r",?\s*so this should get (?:an? )?(?:human )?(?:ops|operator)?\s*review\.?$",
+    re.IGNORECASE,
 )
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 # EIP-2718 transaction types occupy 0x01–0x7f, while signed legacy and current
 # typed transactions use the 0xf8–0xff long-list RLP envelope. The 80-byte hex
 # tail floor includes compact signed transfers while excluding hashes and addresses.
@@ -423,19 +421,12 @@ def _handoff_is_allowed(
 def _strip_optional_handoff_language(answer: str) -> str:
     sentences = [
         sentence.strip()
-        for sentence in re.split(r"(?<=[.!?])\s+", answer.strip())
+        for sentence in _SENTENCE_SPLIT_RE.split(answer.strip())
         if sentence.strip()
     ]
     filtered: list[str] = []
     for sentence in sentences:
-        stripped_sentence = sentence
-        for pattern in _OPTIONAL_HANDOFF_CLAUSE_PATTERNS:
-            stripped_sentence = re.sub(
-                pattern,
-                ".",
-                stripped_sentence,
-                flags=re.IGNORECASE,
-            ).strip()
+        stripped_sentence = _OPTIONAL_HANDOFF_CLAUSE_RE.sub(".", sentence).strip()
         if not stripped_sentence:
             continue
         if any(

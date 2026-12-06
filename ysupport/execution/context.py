@@ -128,14 +128,14 @@ def build_contextual_hints(
             "Use that chain for continued investigation unless the user explicitly corrects it."
         )
     if known_tx_hashes and not any(
-        tx_hash in aggregated_text for tx_hash in known_tx_hashes
+        tx_hash.lower() in lowered_text for tx_hash in known_tx_hashes
     ):
         hints.append(
             "This is a follow-up to an existing transaction investigation. "
             "Continue the onchain investigation yourself and do not ask the user to choose between receipt decoding, log inspection, or contract calls."
         )
     wallet_hint_added = False
-    if known_wallet and known_wallet not in aggregated_text:
+    if known_wallet and known_wallet.lower() not in lowered_text:
         hints.append(
             f"Known wallet for this ticket is {known_wallet}. "
             "Use it if needed; do not ask again unless the user corrects it."

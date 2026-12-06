@@ -15,7 +15,6 @@ from ysupport.execution.codex_support_endpoint import (
 )
 from ysupport.execution.codex_support_subprocess import (
     CodexSupportExecutionOutput,
-    parse_codex_support_execution_output,
 )
 from ysupport.execution.transport import (
     TicketExecutionTransportRequest,
@@ -221,34 +220,3 @@ class CodexSupportEndpointTests(unittest.IsolatedAsyncioTestCase):
                 canonical_source.read_text(encoding="utf-8"),
                 '{"auth_mode":"canonical-fresh"}',
             )
-
-    def test_parse_codex_support_execution_output_uses_only_final_answer(self) -> None:
-        stdout_text = "\n".join(
-            [
-                json.dumps(
-                    {
-                        "type": "item.completed",
-                        "item": {
-                            "type": "mcp_tool_call",
-                            "tool": "search_documentation",
-                            "result": {
-                                "structured_content": {
-                                    "result": "Docs answer\n\n- bullet"
-                                }
-                            },
-                        },
-                    }
-                ),
-                json.dumps(
-                    {
-                        "type": "item.completed",
-                        "item": {
-                            "type": "agent_message",
-                            "text": '{"answer":"final","evidence_summary":"x","handoff_reason":null,"requires_human_handoff":false,"used_tools":["ysupport_mcp.search_documentation"]}',
-                        },
-                    }
-                ),
-            ]
-        )
-        execution_output = parse_codex_support_execution_output(stdout_text)
-        self.assertIn('"answer":"final"', execution_output.final_response_text)

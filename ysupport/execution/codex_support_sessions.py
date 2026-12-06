@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -19,6 +19,7 @@ _SESSION_ID_RE = re.compile(
     re.IGNORECASE,
 )
 _SESSION_UUID_RE = re.compile(_SESSION_UUID_PATTERN)
+SESSION_UUID_RE = _SESSION_UUID_RE
 
 
 @dataclass
@@ -136,10 +137,8 @@ class CodexSupportSessionManager:
                 last_human_handoff_active=human_handoff_active,
             )
         else:
-            record = CodexSupportSessionRecord(
-                conversation_key=existing.conversation_key,
-                session_id=existing.session_id,
-                created_at_utc=existing.created_at_utc,
+            record = replace(
+                existing,
                 updated_at_utc=now,
                 run_count=existing.run_count + 1,
                 consecutive_failures=0,
@@ -163,19 +162,12 @@ class CodexSupportSessionManager:
         existing = self.load(conversation_key)
         if existing is None:
             return None
-        failed = CodexSupportSessionRecord(
-            conversation_key=existing.conversation_key,
-            session_id=existing.session_id,
-            created_at_utc=existing.created_at_utc,
-            updated_at_utc=existing.updated_at_utc,
-            run_count=existing.run_count,
+        failed = replace(
+            existing,
             consecutive_failures=existing.consecutive_failures + 1,
             last_artifact_dir=artifact_dir or existing.last_artifact_dir,
             last_error=error_text,
             last_error_at_utc=_utc_now_iso(),
-            last_requested_intent=existing.last_requested_intent,
-            last_guardrail_profile=existing.last_guardrail_profile,
-            last_human_handoff_active=existing.last_human_handoff_active,
         )
         self._write(failed)
         return failed

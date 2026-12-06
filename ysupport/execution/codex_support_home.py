@@ -42,12 +42,13 @@ def prune_codex_support_caches(codex_home: Path, *, cutoff: datetime) -> int:
     if staging.is_dir() and not staging.is_symlink():
         candidates.extend(staging.iterdir())
     removed = 0
+    resolved_home = codex_home.resolve()
     for path in candidates:
         try:
             if (
                 path.is_symlink()
                 or not path.is_dir()
-                or not path.resolve().is_relative_to(codex_home.resolve())
+                or not path.resolve().is_relative_to(resolved_home)
             ):
                 continue
             entries = [path, *path.rglob("*")]
@@ -203,39 +204,13 @@ def build_codex_support_config_toml(
 ) -> str:
     normalized_ysupport_mcp_url = ysupport_mcp_url.strip()
     normalized_mcp_server_api_key = mcp_server_api_key.strip()
-    normalized_web_search_mode = web_search_mode.strip()
-    quoted_instructions_path = _toml_string(str(instructions_path))
-    quoted_url = _toml_string(normalized_ysupport_mcp_url)
-    quoted_api_key = _toml_string(f"Bearer {normalized_mcp_server_api_key}")
-    quoted_web_search_mode = _toml_string(normalized_web_search_mode)
-    return "\n".join(
-        _codex_support_config_lines(
-            quoted_instructions_path=quoted_instructions_path,
-            quoted_web_search_mode=quoted_web_search_mode,
-            quoted_url=quoted_url,
-            quoted_api_key=quoted_api_key,
-            ysupport_mcp_enabled=bool(
-                normalized_ysupport_mcp_url and normalized_mcp_server_api_key
-            ),
-        )
-    )
-
-
-def _codex_support_config_lines(
-    *,
-    quoted_instructions_path: str,
-    quoted_web_search_mode: str,
-    quoted_url: str,
-    quoted_api_key: str,
-    ysupport_mcp_enabled: bool,
-) -> list[str]:
     lines = [
         'approval_policy = "never"',
         'sandbox_mode = "danger-full-access"',
         "allow_login_shell = false",
         'cli_auth_credentials_store = "file"',
-        f"model_instructions_file = {quoted_instructions_path}",
-        f"web_search = {quoted_web_search_mode}",
+        f"model_instructions_file = {_toml_string(str(instructions_path))}",
+        f"web_search = {_toml_string(web_search_mode.strip())}",
         "",
         "[history]",
         'persistence = "none"',
@@ -245,20 +220,20 @@ def _codex_support_config_lines(
         "multi_agent = false",
         "shell_tool = true",
     ]
-    if ysupport_mcp_enabled:
+    if normalized_ysupport_mcp_url and normalized_mcp_server_api_key:
         lines.extend(
             [
                 "",
                 "[mcp_servers.ysupport]",
                 "enabled = true",
-                f"url = {quoted_url}",
+                f"url = {_toml_string(normalized_ysupport_mcp_url)}",
                 "",
                 "[mcp_servers.ysupport.http_headers]",
-                f"Authorization = {quoted_api_key}",
+                f"Authorization = {_toml_string(f'Bearer {normalized_mcp_server_api_key}')}",
                 "",
             ]
         )
-    return lines
+    return "\n".join(lines)
 
 
 def _toml_string(value: str) -> str:

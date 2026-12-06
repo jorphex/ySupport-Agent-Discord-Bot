@@ -277,7 +277,7 @@ def _capture_process_group_id(process: asyncio.subprocess.Process) -> int | None
         return process.pid
 
 
-async def _terminate_subprocess(
+async def terminate_subprocess(
     process: asyncio.subprocess.Process,
     process_group_id: int | None,
 ) -> None:
@@ -292,3 +292,16 @@ async def _terminate_subprocess(
     finally:
         if process.returncode is None:
             await process.wait()
+
+
+_terminate_subprocess = terminate_subprocess
+
+
+async def await_uninterruptible(awaitable: Any) -> Any:
+    task = awaitable if isinstance(awaitable, asyncio.Task) else asyncio.create_task(awaitable)
+    while not task.done():
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+    return task.result()

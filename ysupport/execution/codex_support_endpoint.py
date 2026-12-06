@@ -250,10 +250,12 @@ class CodexSupportTicketExecutionJsonEndpoint:
             if not admitted:
                 return 0
             active_session_ids = {
-                record.session_id for record in self.session_manager.list_records()
+                record.session_id
+                for record in await asyncio.to_thread(self.session_manager.list_records)
             }
             cutoff = datetime.now(timezone.utc) - self.session_manager.max_age
-            session_ids = _expired_unreferenced_rollout_ids(
+            session_ids = await asyncio.to_thread(
+                _expired_unreferenced_rollout_ids,
                 self.codex_home,
                 active_session_ids=active_session_ids,
                 cutoff=cutoff,
@@ -382,163 +384,168 @@ class CodexSupportTicketExecutionJsonEndpoint:
             prefix="ticket-codex-support-run-",
         )
         with workspace as run_dir:
-            async with InternalRpcServer(
-                run_dir, timeout_seconds=self.timeout_seconds
-            ) as internal_rpc:
-                support_request = SupportTurnRequest.from_ticket_execution_request(
-                    request,
-                    ysupport_mcp_enabled=self.ysupport_mcp_enabled,
-                )
-                support_request.support_state["internal_rpc"] = internal_rpc.description
-                workflow_context = support_request.support_state.get("workflow_context", {})
-                session_record = (
-                    self.session_manager.load_for_turn(
-                        conversation_key=conversation_key,
-                        requested_intent=support_request.requested_intent,
-                        guardrail_profile=workflow_context.get("guardrail_profile"),
-                        human_handoff_active=bool(
-                            support_request.support_state.get("human_handoff_active")
-                        ),
+            export_workspace = False
+            exported_run_dir: Path | None = None
+            try:
+                async with InternalRpcServer(
+                    run_dir, timeout_seconds=self.timeout_seconds
+                ) as internal_rpc:
+                    support_request = SupportTurnRequest.from_ticket_execution_request(
+                        request,
+                        ysupport_mcp_enabled=self.ysupport_mcp_enabled,
                     )
-                    if self.session_manager is not None and conversation_key is not None
-                    else None
-                )
-                await prepare_support_request_attachments(
-                    support_request,
-                    run_dir=run_dir,
-                )
-                bundle = _build_codex_support_execution_bundle(
-                    support_request=support_request,
-                    run_dir=run_dir,
-                    codex_command=self.codex_command,
-                    model=self.model,
-                    reasoning_effort=self.reasoning_effort,
-                    resume_session_id=session_record.session_id if session_record else None,
-                )
-                persist_session = True
-                export_workspace = True
-                exported_run_dir: Path | None = None
-                timings["setup_ms"] = round((monotonic() - setup_started) * 1000)
-                execution_started = monotonic()
-                try:
-                    execution_output = await self._run_codex(
-                        bundle=bundle,
-                        run_dir=run_dir,
-                        hooks=hooks,
-                    )
-                    if hooks is not None and hooks.steering is not None:
-                        if any(
-                            entry.submitted and not entry.observed
-                            for entry in hooks.steering.inputs
-                        ):
-                            persist_session = False
-                            if self.session_manager is not None and conversation_key is not None:
-                                self.session_manager.reset(conversation_key)
-                        updated_job = deserialize_investigation_job(request.investigation_job)
-                        for entry in hooks.steering.consumed:
-                            request.aggregated_text += "\n" + entry.text
-                            request.attachments.extend(entry.attachments)
-                            support_request.attachments.extend(entry.prepared_attachments)
-                            if entry.evidence is not None:
-                                updated_job.evidence = deserialize_investigation_evidence(entry.evidence)
-                            else:
-                                merge_explicit_evidence(updated_job, entry.text)
-                        request.investigation_job = serialize_investigation_job(updated_job)
-                        support_request.current_user_message = request.aggregated_text
-                        support_request.evidence = dict(request.investigation_job["evidence"])
-                        if hooks.steering.consumed:
-                            final_request = SupportTurnRequest.from_ticket_execution_request(
-                                request, ysupport_mcp_enabled=self.ysupport_mcp_enabled,
-                            )
-                            support_request.support_state["known_targets"] = final_request.support_state["known_targets"]
-                            support_request.support_state["current_turn_context"].extend(
-                                hint for entry in hooks.steering.consumed for hint in entry.system_hints
-                            )
-                            (run_dir / "support_request.final.json").write_text(support_request.to_json())
-                    try:
-                        support_result = verify_support_turn_result(
-                            SupportTurnResult.from_json(
-                                execution_output.final_response_text
+                    support_request.support_state["internal_rpc"] = internal_rpc.description
+                    workflow_context = support_request.support_state.get("workflow_context", {})
+                    session_record = (
+                        self.session_manager.load_for_turn(
+                            conversation_key=conversation_key,
+                            requested_intent=support_request.requested_intent,
+                            guardrail_profile=workflow_context.get("guardrail_profile"),
+                            human_handoff_active=bool(
+                                support_request.support_state.get("human_handoff_active")
                             ),
-                            support_request,
                         )
-                    except SignedTransactionSafetyViolation:
-                        persist_session = False
-                        export_workspace = False
-                        logging.warning(
-                            "Codex support output crossed the signed-transaction "
-                            "safety boundary for %s; requesting one safe rewrite.",
-                            conversation_key or "unkeyed conversation",
+                        if self.session_manager is not None and conversation_key is not None
+                        else None
+                    )
+                    await prepare_support_request_attachments(
+                        support_request,
+                        run_dir=run_dir,
+                    )
+                    bundle = _build_codex_support_execution_bundle(
+                        support_request=support_request,
+                        run_dir=run_dir,
+                        codex_command=self.codex_command,
+                        model=self.model,
+                        reasoning_effort=self.reasoning_effort,
+                        resume_session_id=session_record.session_id if session_record else None,
+                    )
+                    persist_session = True
+                    export_workspace = True
+                    timings["setup_ms"] = round((monotonic() - setup_started) * 1000)
+                    execution_started = monotonic()
+                    try:
+                        execution_output = await self._run_codex(
+                            bundle=bundle,
+                            support_request=support_request,
+                            run_dir=run_dir,
+                            hooks=hooks,
                         )
-                        rewrite_session_id = (
-                            self._extract_session_id_from_run_dir(run_dir)
-                            or bundle.resumed_session_id
-                        )
-                        _discard_unsafe_execution_stdout(run_dir)
-                        if rewrite_session_id is None:
-                            raise
-                        try:
-                            if (
-                                self.session_manager is not None
-                                and conversation_key is not None
+                        if hooks is not None and hooks.steering is not None:
+                            if any(
+                                entry.submitted and not entry.observed
+                                for entry in hooks.steering.inputs
                             ):
-                                self.session_manager.reset(conversation_key)
-                            rewrite_run_dir = (
-                                run_dir / "transaction-safety-rewrite"
-                            )
-                            rewrite_bundle = _build_codex_support_execution_bundle(
-                                support_request=support_request,
-                                run_dir=rewrite_run_dir,
-                                codex_command=self.codex_command,
-                                model=self.model,
-                                reasoning_effort=self.reasoning_effort,
-                                resume_session_id=rewrite_session_id,
-                                transaction_safety_rewrite=True,
-                            )
-                            rewrite_output = await self._run_codex(
-                                bundle=rewrite_bundle,
-                                run_dir=rewrite_run_dir,
-                                hooks=(TicketExecutionHooks(send_progress_update=hooks.send_progress_update)
-                                       if hooks else None),
-                            )
+                                persist_session = False
+                                if self.session_manager is not None and conversation_key is not None:
+                                    self.session_manager.reset(conversation_key)
+                            updated_job = deserialize_investigation_job(request.investigation_job)
+                            for entry in hooks.steering.consumed:
+                                request.aggregated_text += "\n" + entry.text
+                                request.attachments.extend(entry.attachments)
+                                support_request.attachments.extend(entry.prepared_attachments)
+                                if entry.evidence is not None:
+                                    updated_job.evidence = deserialize_investigation_evidence(entry.evidence)
+                                else:
+                                    merge_explicit_evidence(updated_job, entry.text)
+                            request.investigation_job = serialize_investigation_job(updated_job)
+                            support_request.current_user_message = request.aggregated_text
+                            support_request.evidence = dict(request.investigation_job["evidence"])
+                            if hooks.steering.consumed:
+                                final_request = SupportTurnRequest.from_ticket_execution_request(
+                                    request, ysupport_mcp_enabled=self.ysupport_mcp_enabled,
+                                )
+                                support_request.support_state["known_targets"] = final_request.support_state["known_targets"]
+                                support_request.support_state["current_turn_context"].extend(
+                                    hint for entry in hooks.steering.consumed for hint in entry.system_hints
+                                )
+                                (run_dir / "support_request.final.json").write_text(support_request.to_json())
+                        try:
                             support_result = verify_support_turn_result(
                                 SupportTurnResult.from_json(
-                                    rewrite_output.final_response_text
+                                    execution_output.final_response_text
                                 ),
                                 support_request,
                             )
-                        finally:
-                            await self._retire_contaminated_session(
-                                rewrite_session_id
+                        except SignedTransactionSafetyViolation:
+                            persist_session = False
+                            export_workspace = False
+                            logging.warning(
+                                "Codex support output crossed the signed-transaction "
+                                "safety boundary for %s; requesting one safe rewrite.",
+                                conversation_key or "unkeyed conversation",
                             )
-                    grounded_result, verified_evidence = ground_material_claims(
-                        support_result, support_request, internal_rpc.verified_evidence, internal_rpc.evidence_scopes)
-                    if grounded_result.answer != support_result.answer:
-                        # A resumed turn should see the reply we sent, not the draft we replaced.
-                        persist_session = False
-                        if self.session_manager is not None and conversation_key is not None:
-                            self.session_manager.reset(conversation_key)
-                    support_result = grounded_result
-                except Exception as exc:
-                    if (
-                        self.session_manager is not None
-                        and conversation_key is not None
-                        and session_record is not None
-                    ):
-                        self.session_manager.record_failure(
-                            conversation_key=conversation_key,
-                            error_text=str(exc),
-                        )
-                    raise
-                finally:
-                    timings["execution_ms"] = round((monotonic() - execution_started) * 1000)
-                    await internal_rpc.close()
-                    if export_workspace:
-                        exported_run_dir = safe_export_workspace_copy(
-                            workspace,
-                            logger_name=__name__,
-                            context="codex support execution",
-                        )
+                            rewrite_session_id = (
+                                execution_output.session_id
+                                or self._extract_session_id_from_run_dir(run_dir)
+                                or bundle.resumed_session_id
+                            )
+                            _discard_unsafe_execution_stdout(run_dir)
+                            if rewrite_session_id is None:
+                                raise
+                            try:
+                                if (
+                                    self.session_manager is not None
+                                    and conversation_key is not None
+                                ):
+                                    self.session_manager.reset(conversation_key)
+                                rewrite_run_dir = (
+                                    run_dir / "transaction-safety-rewrite"
+                                )
+                                rewrite_bundle = _build_codex_support_execution_bundle(
+                                    support_request=support_request,
+                                    run_dir=rewrite_run_dir,
+                                    codex_command=self.codex_command,
+                                    model=self.model,
+                                    reasoning_effort=self.reasoning_effort,
+                                    resume_session_id=rewrite_session_id,
+                                    transaction_safety_rewrite=True,
+                                )
+                                rewrite_output = await self._run_codex(
+                                    bundle=rewrite_bundle,
+                                    support_request=support_request,
+                                    run_dir=rewrite_run_dir,
+                                    hooks=(TicketExecutionHooks(send_progress_update=hooks.send_progress_update)
+                                           if hooks else None),
+                                )
+                                support_result = verify_support_turn_result(
+                                    SupportTurnResult.from_json(
+                                        rewrite_output.final_response_text
+                                    ),
+                                    support_request,
+                                )
+                            finally:
+                                await self._retire_contaminated_session(
+                                    rewrite_session_id
+                                )
+                        grounded_result, verified_evidence = ground_material_claims(
+                            support_result, support_request, internal_rpc.verified_evidence, internal_rpc.evidence_scopes)
+                        if grounded_result.answer != support_result.answer:
+                            # A resumed turn should see the reply we sent, not the draft we replaced.
+                            persist_session = False
+                            if self.session_manager is not None and conversation_key is not None:
+                                self.session_manager.reset(conversation_key)
+                        support_result = grounded_result
+                    except Exception as exc:
+                        if (
+                            self.session_manager is not None
+                            and conversation_key is not None
+                            and session_record is not None
+                        ):
+                            self.session_manager.record_failure(
+                                conversation_key=conversation_key,
+                                error_text=str(exc),
+                            )
+                        raise
+                    finally:
+                        timings["execution_ms"] = round((monotonic() - execution_started) * 1000)
+            finally:
+                if export_workspace:
+                    exported_run_dir = safe_export_workspace_copy(
+                        workspace,
+                        logger_name=__name__,
+                        context="codex support execution",
+                    )
 
             try:
                 response_json = support_result_to_transport_result(
@@ -567,7 +574,8 @@ class CodexSupportTicketExecutionJsonEndpoint:
                 and conversation_key is not None
             ):
                 session_id = (
-                    self._extract_session_id_from_run_dir(run_dir)
+                    execution_output.session_id
+                    or self._extract_session_id_from_run_dir(run_dir)
                     or bundle.resumed_session_id
                 )
                 if session_id is not None:
@@ -599,12 +607,12 @@ class CodexSupportTicketExecutionJsonEndpoint:
         self,
         *,
         bundle: CodexSupportExecutionBundle,
+        support_request: SupportTurnRequest,
         run_dir: Path,
         hooks: TicketExecutionHooks | None,
     ) -> CodexSupportExecutionOutput:
         if self.app_server_command and hooks is not None and hooks.steering is not None:
             from ysupport.execution.codex_support_app_server import run_codex_support_app_server
-            support_request = SupportTurnRequest(**json.loads(bundle.support_request_path.read_text()))
             if support_request.current_turn_source != "user" or support_request.channel_type != "ticket":
                 raise TicketExecutionNonFallbackError("Only ordinary ticket-owner turns support steering.")
             return await run_codex_support_app_server(

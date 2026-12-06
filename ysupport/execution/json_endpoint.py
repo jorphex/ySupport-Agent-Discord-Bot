@@ -269,7 +269,10 @@ def _build_single_ticket_execution_json_endpoint(
         command = list(_subprocess_command())
         return SubprocessTicketExecutionJsonEndpoint(
             command,
-            allowed_command_prefixes=_allowed_subprocess_prefixes(command),
+            allowed_command_prefixes=_allowed_command_prefixes(
+                command,
+                config.TICKET_EXECUTION_ALLOWED_COMMAND_PREFIXES,
+            ),
             cwd=config.TICKET_EXECUTION_SUBPROCESS_CWD,
             env=_subprocess_env(),
             artifact_dir=artifact_dir,
@@ -289,7 +292,7 @@ def _build_single_ticket_execution_json_endpoint(
             ysupport_mcp_url=config.TICKET_EXECUTION_CODEX_YSUPPORT_MCP_URL,
             mcp_server_api_key=config.MCP_SERVER_API_KEY,
             web_search_mode=config.TICKET_EXECUTION_CODEX_WEB_SEARCH_MODE,
-            allowed_command_prefixes=_allowed_codex_prefixes(
+            allowed_command_prefixes=_allowed_command_prefixes(
                 command,
                 config.TICKET_EXECUTION_ALLOWED_COMMAND_PREFIXES,
             ),
@@ -320,20 +323,15 @@ def resolve_ticket_execution_base_command(mode: str) -> list[str] | None:
     return None
 
 
-def _allowed_codex_prefixes(command: Sequence[str], extra_prefixes: Sequence[Sequence[str]]) -> list[list[str]]:
+def _allowed_command_prefixes(
+    command: Sequence[str],
+    extra_prefixes: Sequence[Sequence[str]],
+) -> list[list[str]]:
     prefixes = [list(command)]
     for prefix in extra_prefixes:
         prefix_list = list(prefix)
         if prefix_list not in prefixes:
             prefixes.append(prefix_list)
-    return prefixes
-
-
-def _allowed_subprocess_prefixes(command: Sequence[str]) -> list[list[str]]:
-    prefixes = [list(command)]
-    for prefix in config.TICKET_EXECUTION_ALLOWED_COMMAND_PREFIXES:
-        if prefix not in prefixes:
-            prefixes.append(prefix)
     return prefixes
 
 

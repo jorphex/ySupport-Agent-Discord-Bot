@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -30,27 +31,37 @@ async def prepare_support_request_attachments(
         return
     attachments_dir = Path(run_dir) / "attachments"
     attachments_dir.mkdir(parents=True, exist_ok=True)
-    prepared: list[dict[str, object]] = []
-    for index, attachment in enumerate(attachments, start=1):
-        item = dict(attachment)
-        item["local_path"] = None
-        if not attachment_is_image(item):
-            prepared.append(item)
-            continue
-        try:
-            local_path = await _download_attachment_image(
-                attachment=item,
-                attachments_dir=attachments_dir,
-                index=index,
-            )
-        except Exception as exc:
-            filename = str(item.get("filename") or f"attachment {index}")
-            raise AttachmentPreparationError(
-                f"Could not prepare image attachment {filename}: {exc}"
-            ) from exc
-        item["is_image"] = True
-        item["local_path"] = str(local_path)
-        prepared.append(item)
+    prepared: list[dict[str, object]] = [{**attachment, "local_path": None} for attachment in attachments]
+    image_indices = [idx for idx, item in enumerate(prepared) if attachment_is_image(item)]
+    if image_indices:
+        use_shared_session = _download_attachment_image is _default_download_attachment_image
+        timeout = aiohttp.ClientTimeout(total=20)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async def _prepare_one(idx: int) -> None:
+                item = prepared[idx]
+                try:
+                    if use_shared_session:
+                        local_path = await _download_attachment_image_with_session(
+                            attachment=item,
+                            attachments_dir=attachments_dir,
+                            index=idx + 1,
+                            session=session,
+                        )
+                    else:
+                        local_path = await _download_attachment_image(
+                            attachment=item,
+                            attachments_dir=attachments_dir,
+                            index=idx + 1,
+                        )
+                except Exception as exc:
+                    filename = str(item.get("filename") or f"attachment {idx + 1}")
+                    raise AttachmentPreparationError(
+                        f"Could not prepare image attachment {filename}: {exc}"
+                    ) from exc
+                item["is_image"] = True
+                item["local_path"] = str(local_path)
+
+            await asyncio.gather(*(_prepare_one(idx) for idx in image_indices))
     support_request.attachments = prepared
 
 
@@ -106,29 +117,46 @@ async def _read_attachment_image_body(response: aiohttp.ClientResponse) -> bytes
     return bytes(body)
 
 
-async def _download_attachment_image(
+async def _download_attachment_image_with_session(
     *,
     attachment: dict[str, object],
     attachments_dir: Path,
     index: int,
+    session: aiohttp.ClientSession,
 ) -> Path:
     url = _validate_attachment_image_source(attachment)
     source_name = str(attachment.get("filename") or "").strip()
     suffix = Path(source_name).suffix or Path(urlparse(url).path).suffix or ".img"
     safe_suffix = suffix if suffix.startswith(".") else f".{suffix}"
     target_path = attachments_dir / f"attachment_{index}{safe_suffix.lower()}"
-    timeout = aiohttp.ClientTimeout(total=20)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.get(url) as response:
-            response.raise_for_status()
-            response_host = (response.url.host or "").lower()
-            if response_host not in _ALLOWED_DISCORD_ATTACHMENT_HOSTS:
-                raise ValueError("Attachment redirect left the Discord CDN.")
-            body = await _read_attachment_image_body(response)
-            content_type = (response.headers.get("Content-Type") or "").strip().lower()
+    async with session.get(url) as response:
+        response.raise_for_status()
+        response_host = (response.url.host or "").lower()
+        if response_host not in _ALLOWED_DISCORD_ATTACHMENT_HOSTS:
+            raise ValueError("Attachment redirect left the Discord CDN.")
+        body = await _read_attachment_image_body(response)
+        content_type = (response.headers.get("Content-Type") or "").strip().lower()
     if not body:
         raise ValueError("Attachment download returned empty body.")
     if not content_type.startswith("image/"):
         raise ValueError("Attachment is not an image.")
     target_path.write_bytes(body)
     return target_path
+
+
+async def _download_attachment_image(
+    *,
+    attachment: dict[str, object],
+    attachments_dir: Path,
+    index: int,
+) -> Path:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
+        return await _download_attachment_image_with_session(
+            attachment=attachment,
+            attachments_dir=attachments_dir,
+            index=index,
+            session=session,
+        )
+
+
+_default_download_attachment_image = _download_attachment_image
