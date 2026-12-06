@@ -303,14 +303,17 @@ def process_and_embed_source(
         and prior.get("embedding_model") == EMBEDDING_MODEL
         and prior.get("pipeline_version") == PIPELINE_VERSION
     )
-    live_matches = namespace_matches_expected(
-        index,
-        namespace,
-        desired_id_set,
-        stats_count=stats_count,
-        listed_ids=live_ids,
-    )
-    if not force_refresh and state_matches and live_matches:
+    if (
+        not force_refresh
+        and state_matches
+        and namespace_matches_expected(
+            index,
+            namespace,
+            desired_id_set,
+            stats_count=stats_count,
+            listed_ids=live_ids,
+        )
+    ):
         print(
             f"Unchanged: {namespace} already has the expected {len(docs)} vectors; "
             "skipping embeddings and writes."

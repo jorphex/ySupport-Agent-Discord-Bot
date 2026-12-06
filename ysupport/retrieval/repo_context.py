@@ -15,7 +15,6 @@ from ysupport.retrieval.repo_context_build import (
     build_repo_context_index,
     load_repo_manifest,
     manifest_hash,
-    validate_repo_manifest,
 )
 
 
@@ -26,7 +25,6 @@ __all__ = [
     "build_repo_context_index",
     "load_repo_manifest",
     "manifest_hash",
-    "validate_repo_manifest",
     "get_repo_context_status",
     "search_repo_context",
     "format_repo_search_results",
@@ -177,9 +175,12 @@ def _fts_query(query: str) -> str:
     return " OR ".join(f"{token}*" for token in unique_tokens)
 
 
+_LEGACY_QUERY_RE = re.compile(r"\b(?:veyfi|ve yfi|legacy|v1|migrate|migration)\b")
+
+
 def _repo_scope(query: str) -> tuple[bool, list[str]]:
     lowered = query.lower()
-    include_legacy = any(term in lowered for term in ["veyfi", "ve yfi", "legacy", "v1", "migrate", "migration"])
+    include_legacy = bool(_LEGACY_QUERY_RE.search(lowered))
     preferred_products = {
         "styfi": "styfi",
         "vault": "vaults",
@@ -188,6 +189,8 @@ def _repo_scope(query: str) -> tuple[bool, list[str]]:
         "strategies": "strategy",
         "periphery": "periphery",
         "security": "security",
+        "flex": "flex",
+        "risk": "risk",
     }
     product_filters = [
         product_tag
@@ -299,8 +302,7 @@ def _rerank_repo_rows(
 ) -> list[sqlite3.Row]:
     query_lower = query.lower()
     tokens = _query_tokens(query)
-    symbol_tokens = [token for token in tokens if "_" in token]
-    file_tokens = {token for token in tokens if token.endswith(("vy", "sol")) or token.startswith("vault")}
+    file_tokens = {token for token in tokens if token.startswith("vault")}
     file_hints = [(hint, Path(hint).stem) for hint in hints.files]
     code_oriented = hints.code_oriented
     ui_terms = {"ui", "frontend", "screen", "dashboard", "display", "button"}
@@ -353,12 +355,8 @@ def _rerank_repo_rows(
             elif contract_hint in path_name:
                 boost += 6.0
 
-        if any(token in title for token in symbol_tokens):
-            boost += 8.0
         if any(token in path_name for token in file_tokens):
             boost += 4.0
-        if "vaultv3.vy" in query_lower and "vaultv3.vy" in path:
-            boost += 6.0
         if code_oriented and segment_type in {"function", "contract", "interface", "library"}:
             boost += 4.0
         if code_oriented and file_path.suffix in {".vy", ".sol"}:
@@ -426,10 +424,13 @@ def search_repo_context(
     limit: Optional[int] = None,
     include_legacy: Optional[bool] = None,
     db_path: Path | str | None = None,
+    *,
+    check_status: bool = True,
 ) -> list[RepoSearchResult]:
-    status = get_repo_context_status(db_path=db_path, enabled=True)
-    if status["state"] not in {"ready", "available"}:
-        return []
+    if check_status:
+        status = get_repo_context_status(db_path=db_path, enabled=True)
+        if status["state"] not in {"ready", "available"}:
+            return []
 
     fts_query = _fts_query(query)
     if not fts_query:
@@ -488,20 +489,47 @@ def search_repo_context(
     ]
 
 
+def _format_artifact_header(
+    *,
+    artifact_ref: str,
+    repo_name: str,
+    repo_ref: str,
+    path: str,
+    segment_type: str,
+    authority_tag: str,
+    product_tag: str,
+    legacy: bool,
+    title: str,
+) -> list[str]:
+    legacy_text = " legacy=true" if legacy else ""
+    return [
+        f"Artifact: {artifact_ref}",
+        f"Repo Source: {repo_name}@{repo_ref}",
+        f"Path: {path}",
+        f"Type: {segment_type} [{authority_tag}/{product_tag}{legacy_text}]",
+        f"Title: {title}",
+    ]
+
+
 def format_repo_search_results(results: Iterable[RepoSearchResult]) -> str:
     parts = []
     artifact_refs: list[str] = []
     for result in results:
-        legacy_text = " legacy=true" if result.legacy else ""
         artifact_refs.append(result.artifact_ref)
         parts.append(
             "\n".join(
                 [
-                    f"Artifact: {result.artifact_ref}",
-                    f"Repo Source: {result.repo_name}@{result.repo_ref}",
-                    f"Path: {result.path}",
-                    f"Type: {result.segment_type} [{result.authority_tag}/{result.product_tag}{legacy_text}]",
-                    f"Title: {result.title}",
+                    *_format_artifact_header(
+                        artifact_ref=result.artifact_ref,
+                        repo_name=result.repo_name,
+                        repo_ref=result.repo_ref,
+                        path=result.path,
+                        segment_type=result.segment_type,
+                        authority_tag=result.authority_tag,
+                        product_tag=result.product_tag,
+                        legacy=result.legacy,
+                        title=result.title,
+                    ),
                     f"Content:\n{result.snippet}",
                 ]
             )
@@ -510,9 +538,7 @@ def format_repo_search_results(results: Iterable[RepoSearchResult]) -> str:
         return "No matching repo context was found."
     recommended_refs = ", ".join(artifact_refs[:3])
     guidance = (
-        f"Recommended next step: call fetch_repo_artifacts_tool with one or more of these refs before searching again: {recommended_refs}."
-        if recommended_refs
-        else "Recommended next step: answer or escalate based on the retrieved evidence."
+        f"Recommended next step: call fetch_repo_artifacts with one or more of these refs before searching again: {recommended_refs}."
     )
     return "\n\n---\n\n".join(parts) + f"\n\n{guidance}"
 
@@ -553,16 +579,15 @@ def _extract_file_excerpt(content: str, anchor: str, max_chars: int = 3200) -> s
 def fetch_repo_artifacts(
     artifact_refs: Iterable[str],
     db_path: Path | str | None = None,
+    *,
+    check_status: bool = True,
 ) -> list[dict[str, Any]]:
-    status = get_repo_context_status(db_path=db_path, enabled=True)
-    if status["state"] not in {"ready", "available"}:
-        return []
+    if check_status:
+        status = get_repo_context_status(db_path=db_path, enabled=True)
+        if status["state"] not in {"ready", "available"}:
+            return []
 
-    normalized_refs = []
-    for artifact_ref in artifact_refs:
-        stripped = artifact_ref.strip()
-        if stripped and stripped not in normalized_refs:
-            normalized_refs.append(stripped)
+    normalized_refs = list(dict.fromkeys(ref.strip() for ref in artifact_refs if ref.strip()))
     if len(normalized_refs) > MAX_REPO_ARTIFACTS:
         raise ValueError(
             f"At most {MAX_REPO_ARTIFACTS} repo artifacts can be fetched at once."
@@ -572,49 +597,23 @@ def fetch_repo_artifacts(
     with closing(_connect(db_path)) as conn:
         for artifact_ref in normalized_refs:
             kind, artifact_id = _parse_artifact_ref(artifact_ref)
-            if kind == "segment":
-                row = conn.execute(
-                    """
-                    SELECT
-                        segments.id AS artifact_id,
-                        segments.repo_name,
-                        segments.repo_ref,
-                        segments.path,
-                        segments.segment_type,
-                        segments.title,
-                        segments.snippet,
-                        segments.product_tag,
-                        segments.authority_tag,
-                        segments.legacy,
-                        files.content
-                    FROM segments
-                    JOIN files ON files.id = segments.file_id
-                    WHERE segments.id = ?
-                    """,
-                    (artifact_id,),
-                ).fetchone()
-            else:
-                row = conn.execute(
-                    """
-                    SELECT
-                        facts.id AS artifact_id,
-                        facts.repo_name,
-                        facts.repo_ref,
-                        facts.path,
-                        facts.fact_type AS segment_type,
-                        facts.fact_key AS title,
-                        facts.fact_value AS snippet,
-                        facts.product_tag,
-                        facts.authority_tag,
-                        facts.legacy,
-                        files.content
-                    FROM facts
-                    JOIN files ON files.id = facts.file_id
-                    WHERE facts.id = ?
-                    """,
-                    (artifact_id,),
-                ).fetchone()
-
+            table = "segments" if kind == "segment" else "facts"
+            columns = (
+                "artifact.segment_type, artifact.title, artifact.snippet"
+                if kind == "segment"
+                else "artifact.fact_type AS segment_type, artifact.fact_key AS title, artifact.fact_value AS snippet"
+            )
+            row = conn.execute(
+                f"""
+                SELECT artifact.id AS artifact_id, artifact.repo_name, artifact.repo_ref,
+                    artifact.path, {columns}, artifact.product_tag, artifact.authority_tag,
+                    artifact.legacy, files.content
+                FROM {table} AS artifact
+                JOIN files ON files.id = artifact.file_id
+                WHERE artifact.id = ?
+                """,
+                (artifact_id,),
+            ).fetchone()
             if not row:
                 continue
 
@@ -637,22 +636,26 @@ def fetch_repo_artifacts(
 
 
 def format_repo_artifacts(artifacts: Iterable[dict[str, Any]]) -> str:
-    parts = []
-    for artifact in artifacts:
-        legacy_text = " legacy=true" if artifact["legacy"] else ""
-        parts.append(
-            "\n".join(
-                [
-                    f"Artifact: {artifact['artifact_ref']}",
-                    f"Repo Source: {artifact['repo_name']}@{artifact['repo_ref']}",
-                    f"Path: {artifact['path']}",
-                    f"Type: {artifact['segment_type']} [{artifact['authority_tag']}/{artifact['product_tag']}{legacy_text}]",
-                    f"Title: {artifact['title']}",
-                    f"Matched Content:\n{artifact['snippet']}",
-                    f"File Excerpt:\n{artifact['file_excerpt']}",
-                ]
-            )
+    parts = [
+        "\n".join(
+            [
+                *_format_artifact_header(
+                    artifact_ref=artifact["artifact_ref"],
+                    repo_name=artifact["repo_name"],
+                    repo_ref=artifact["repo_ref"],
+                    path=artifact["path"],
+                    segment_type=artifact["segment_type"],
+                    authority_tag=artifact["authority_tag"],
+                    product_tag=artifact["product_tag"],
+                    legacy=bool(artifact["legacy"]),
+                    title=artifact["title"],
+                ),
+                f"Matched Content:\n{artifact['snippet']}",
+                f"File Excerpt:\n{artifact['file_excerpt']}",
+            ]
         )
+        for artifact in artifacts
+    ]
     if not parts:
         return "No repo artifacts were found for the requested references."
     return "\n\n---\n\n".join(parts)

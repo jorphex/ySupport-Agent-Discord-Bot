@@ -125,10 +125,7 @@ def _should_include_flex_docs(query_lower: str) -> bool:
     if any(re.search(pattern, query_lower) for pattern in strong_markers):
         return True
     if re.search(r"\bredemptions?\b", query_lower):
-        return any(
-            marker in query_lower
-            for marker in ("fixed-rate", "fixed rate", "trove", "lender vault", "liquity")
-        )
+        return any(marker in query_lower for marker in ("fixed-rate", "fixed rate"))
     return False
 
 
@@ -189,13 +186,11 @@ async def _build_docs_context(
     if _should_include_flex_docs(query_lower):
         namespaces_to_query.append("flex-docs")
 
-    embedding_text = user_query
-
     try:
         response = await asyncio.to_thread(
             _get_openai_sync_client().embeddings.create,
             model="text-embedding-3-large",
-            input=[embedding_text],
+            input=[user_query],
             encoding_format="float"
         )
         query_embedding = response.data[0].embedding
@@ -242,18 +237,16 @@ async def _build_docs_context(
 
     reranked_matches: List[Dict[str, Any]] = []
     if all_matches:
+        unique_matches_map: Dict[str, Dict[str, Any]] = {}
+        for match in all_matches:
+            unique_matches_map.setdefault(f"{match['namespace']}:{match['id']}", match)
+        unique_matches = list(unique_matches_map.values())
         try:
-            unique_matches_map: Dict[str, Dict[str, Any]] = {}
-            for match in all_matches:
-                match_id = f"{match['namespace']}:{match['id']}"
-                unique_matches_map.setdefault(match_id, match)
-            unique_matches = list(unique_matches_map.values())
-            docs_to_rerank = []
-            for match in unique_matches:
-                metadata = match["metadata"]
-                text_chunk = _truncate_rerank_document(metadata.get("text") or "")
-                source_type = metadata.get("source_type", "unknown")
-                docs_to_rerank.append(f"[source_type={source_type}]\n{text_chunk}")
+            docs_to_rerank = [
+                f"[source_type={match['metadata'].get('source_type', 'unknown')}]\n"
+                f"{_truncate_rerank_document(match['metadata'].get('text') or '')}"
+                for match in unique_matches
+            ]
 
             rerank_response = await asyncio.to_thread(
                 client.inference.rerank,
@@ -267,7 +260,7 @@ async def _build_docs_context(
         except Exception as e:
             logging.error(f"Rerank error: {e}")
             reranked_matches = _top_matches_by_score(
-                all_matches,
+                unique_matches,
                 rerank_top_n,
             )
     else:
@@ -364,6 +357,22 @@ async def core_search_docs_context(user_query: str) -> str:
     return "\n\n".join(sections)
 
 
+async def _repo_context_unavailable_message(caller: str) -> str | None:
+    status = await asyncio.to_thread(get_repo_context_status)
+    if status["state"] in {"ready", "available"}:
+        return None
+    logging.warning(
+        "[CoreTool:%s] Repo context unavailable. state=%s reason=%s",
+        caller,
+        status["state"],
+        status["reason"],
+    )
+    return (
+        f"Repo context unavailable. state={status['state']} reason={status['reason']} "
+        f"db_path={status['db_path']}"
+    )
+
+
 async def core_search_repo_context(
     query: str,
     limit: Optional[int] = None,
@@ -375,23 +384,16 @@ async def core_search_repo_context(
         limit,
         include_legacy,
     )
-    status = get_repo_context_status()
-    if status["state"] not in {"ready", "available"}:
-        logging.warning(
-            "[CoreTool:search_repo_context] Repo context unavailable. state=%s reason=%s",
-            status["state"],
-            status["reason"],
-        )
-        return (
-            f"Repo context unavailable. state={status['state']} reason={status['reason']} "
-            f"db_path={status['db_path']}"
-        )
+    if unavailable := await _repo_context_unavailable_message("search_repo_context"):
+        return unavailable
 
     try:
-        results = search_repo_context(
+        results = await asyncio.to_thread(
+            search_repo_context,
             query,
             limit=limit,
             include_legacy=include_legacy,
+            check_status=False,
         )
         logging.info("[CoreTool:search_repo_context] Returned %s results.", len(results))
         return format_repo_search_results(results)
@@ -402,17 +404,8 @@ async def core_search_repo_context(
 
 async def core_fetch_repo_artifacts(artifact_refs_text: str) -> str:
     logging.info("[CoreTool:fetch_repo_artifacts] artifact_refs_text='%s'", artifact_refs_text)
-    status = get_repo_context_status()
-    if status["state"] not in {"ready", "available"}:
-        logging.warning(
-            "[CoreTool:fetch_repo_artifacts] Repo context unavailable. state=%s reason=%s",
-            status["state"],
-            status["reason"],
-        )
-        return (
-            f"Repo context unavailable. state={status['state']} reason={status['reason']} "
-            f"db_path={status['db_path']}"
-        )
+    if unavailable := await _repo_context_unavailable_message("fetch_repo_artifacts"):
+        return unavailable
 
     artifact_refs = re.findall(r"(?:segment|fact):\d+", artifact_refs_text)
     if not artifact_refs:
@@ -421,7 +414,11 @@ async def core_fetch_repo_artifacts(artifact_refs_text: str) -> str:
         return f"At most {MAX_REPO_ARTIFACTS} repo artifact references can be fetched at once."
 
     try:
-        artifacts = fetch_repo_artifacts(artifact_refs)
+        artifacts = await asyncio.to_thread(
+            fetch_repo_artifacts,
+            artifact_refs,
+            check_status=False,
+        )
         logging.info("[CoreTool:fetch_repo_artifacts] Returned %s artifacts.", len(artifacts))
         return format_repo_artifacts(artifacts)
     except Exception as exc:
@@ -430,7 +427,7 @@ async def core_fetch_repo_artifacts(artifact_refs_text: str) -> str:
 
 
 async def core_repo_context_status() -> str:
-    status = get_repo_context_status()
+    status = await asyncio.to_thread(get_repo_context_status)
     summary = status.get("summary") or {}
     repo_count = summary.get("repos_indexed", 0) if isinstance(summary, dict) else 0
     return (

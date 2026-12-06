@@ -307,11 +307,7 @@ def chunk_text_by_tokens(text, model=TOKEN_ENCODING_MODEL, max_tokens=500, overl
         except Exception as e:
             print(f"⚠️ Error decoding tokens: {e}. Skipping this chunk.")
 
-        next_start = start + max_tokens - overlap_tokens
-        if next_start <= start:
-            start += 1
-        else:
-            start = next_start
+        start += max_tokens - overlap_tokens
 
     return chunks
 
@@ -326,13 +322,19 @@ def chunk_text_by_lines(text, model=TOKEN_ENCODING_MODEL, max_tokens=500, overla
     try:
         encoding = tiktoken.get_encoding(model)
     except Exception as e:
-        print(f"⚠️ Error loading tiktoken encoding: {e}. Falling back to token chunking.")
-        return chunk_text_by_tokens(text, model=model, max_tokens=max_tokens, overlap_tokens=overlap_tokens)
+        print(f"⚠️ Error loading tiktoken encoding: {e}. Skipping chunking for this text.")
+        return []
 
     lines = text.splitlines()
     chunks = []
     current_lines: list[tuple[str, int]] = []
     current_tokens = 0
+
+    def flush_current() -> None:
+        if current_lines:
+            chunk_text = "\n".join(line for line, _ in current_lines).strip()
+            if chunk_text:
+                chunks.append(chunk_text)
 
     def line_token_count(line):
         try:
@@ -356,30 +358,20 @@ def chunk_text_by_lines(text, model=TOKEN_ENCODING_MODEL, max_tokens=500, overla
     for line in lines:
         line_tokens = line_token_count(line)
         if line_tokens > max_tokens:
-            if current_lines:
-                chunk_text = "\n".join(line for line, _ in current_lines).strip()
-                if chunk_text:
-                    chunks.append(chunk_text)
-            subchunks = chunk_text_by_tokens(line, model=model, max_tokens=max_tokens, overlap_tokens=overlap_tokens)
-            chunks.extend(subchunks)
+            flush_current()
+            chunks.extend(chunk_text_by_tokens(line, model=model, max_tokens=max_tokens, overlap_tokens=overlap_tokens))
             current_lines = []
             current_tokens = 0
             continue
 
         if current_tokens + line_tokens > max_tokens and current_lines:
-            chunk_text = "\n".join(line for line, _ in current_lines).strip()
-            if chunk_text:
-                chunks.append(chunk_text)
+            flush_current()
             current_lines, current_tokens = build_overlap(current_lines)
 
         current_lines.append((line, line_tokens))
         current_tokens += line_tokens
 
-    if current_lines:
-        chunk_text = "\n".join(line for line, _ in current_lines).strip()
-        if chunk_text:
-            chunks.append(chunk_text)
-
+    flush_current()
     return chunks
 
 def process_markdown_files(source_dir, excluded_folders, source_type="documentation", base_url=None, route_base_path="/"):
@@ -397,7 +389,16 @@ def process_markdown_files(source_dir, excluded_folders, source_type="documentat
     processed_files = 0
 
     for root, dirs, files in os.walk(source_dir):
-        dirs.sort()
+        rel_root = os.path.relpath(root, source_dir).replace("\\", "/")
+        dirs[:] = sorted(
+            d
+            for d in dirs
+            if not any(
+                (rel_dir := d if rel_root == "." else f"{rel_root}/{d}") == ex
+                or rel_dir.startswith(ex + "/")
+                for ex in excluded_folders
+            )
+        )
         files.sort()
         for file in files:
             if file.endswith((".md", ".mdx")):

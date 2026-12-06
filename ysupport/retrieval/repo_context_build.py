@@ -167,21 +167,19 @@ def _cleanup_unconfigured_repo_cache_dirs(
         shutil.rmtree(child)
 
 
+_LANGUAGE_BY_SUFFIX = {
+    ".sol": "solidity",
+    ".vy": "vyper",
+    ".md": "markdown",
+    ".markdown": "markdown",
+    ".json": "json",
+    ".yaml": "yaml",
+    ".yml": "yaml",
+}
+
+
 def _detect_language(path: str) -> str:
-    suffix = Path(path).suffix.lower()
-    if suffix == ".sol":
-        return "solidity"
-    if suffix == ".vy":
-        return "vyper"
-    if suffix in {".md", ".markdown"}:
-        return "markdown"
-    if suffix == ".json":
-        return "json"
-    if suffix in {".yaml", ".yml"}:
-        return "yaml"
-    if suffix in {".txt", ".rst"}:
-        return "text"
-    return "text"
+    return _LANGUAGE_BY_SUFFIX.get(Path(path).suffix.lower(), "text")
 
 
 def _path_matches(path: str, patterns: Iterable[str]) -> bool:
@@ -502,20 +500,25 @@ def _iter_json_segments(path: str, content: str) -> tuple[list[tuple[str, str, s
 
 def _iter_text_segments(path: str, content: str) -> Iterator[tuple[str, str, str]]:
     start = 0
+    line_offset = 0
+    prev_start = 0
     while start < len(content):
         end = min(start + _TEXT_CHUNK_CHARS, len(content))
         if end < len(content):
             boundary = content.rfind("\n", start + _TEXT_CHUNK_CHARS // 2, end)
             if boundary >= 0:
                 end = boundary + 1
+        if start > prev_start:
+            line_offset += content.count("\n", prev_start, start)
+            prev_start = start
         body = content[start:end].strip()
         if body:
             # Keep the existing first-file identity; subsequent chunks carry locations.
             title = Path(path).name
             kind = "file"
             if start:
-                first = content.count("\n", 0, start) + 1
-                last = content.count("\n", 0, end - 1) + 1
+                first = line_offset + 1
+                last = line_offset + content.count("\n", start, end - 1) + 1
                 title += f": lines {first}-{last}, chars {start}-{end}"
                 kind = "chunk"
             yield kind, title, body
@@ -627,13 +630,8 @@ def _get_build_meta(conn: sqlite3.Connection) -> dict[str, str]:
 
 
 def _clear_repo_rows(conn: sqlite3.Connection, repo_name: str) -> None:
-    file_rows = conn.execute("SELECT id FROM files WHERE repo_name = ?", (repo_name,)).fetchall()
-    file_ids = [row[0] for row in file_rows]
-
-    if file_ids:
-        placeholders = ", ".join("?" for _ in file_ids)
-        conn.execute(f"DELETE FROM segments WHERE file_id IN ({placeholders})", file_ids)
-        conn.execute(f"DELETE FROM facts WHERE file_id IN ({placeholders})", file_ids)
+    conn.execute("DELETE FROM segments WHERE repo_name = ?", (repo_name,))
+    conn.execute("DELETE FROM facts WHERE repo_name = ?", (repo_name,))
     conn.execute("DELETE FROM files WHERE repo_name = ?", (repo_name,))
     conn.execute("DELETE FROM segments_fts WHERE repo_name = ?", (repo_name,))
     conn.execute("DELETE FROM facts_fts WHERE repo_name = ?", (repo_name,))

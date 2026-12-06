@@ -45,7 +45,6 @@ class _FlexMainContentParser(HTMLParser):
         self._list_depth = 0
         self._buffer: list[str] = []
         self._lines: list[str] = []
-        self._active_heading: str | None = None
         self._active_text_tag: str | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -75,10 +74,10 @@ class _FlexMainContentParser(HTMLParser):
             self._active_text_tag = "li"
         elif tag in self._HEADING_TAGS:
             self._flush_buffer()
-            self._active_heading = tag
         elif tag == "a":
             self._current_href = attrs_map.get("href") or None
-        elif tag in {"br"}:
+            self._active_text_tag = "a"
+        elif tag == "br":
             self._buffer.append("\n")
         elif tag in self._TEXT_TAGS:
             self._active_text_tag = tag
@@ -103,9 +102,10 @@ class _FlexMainContentParser(HTMLParser):
             return
         if tag == "a":
             self._current_href = None
+            if self._active_text_tag == "a":
+                self._active_text_tag = None
         elif tag in self._HEADING_TAGS:
             self._flush_buffer(as_heading=tag)
-            self._active_heading = None
         elif tag == "li":
             self._flush_buffer()
             self._active_text_tag = None
@@ -146,7 +146,7 @@ class _FlexMainContentParser(HTMLParser):
     def _flush_buffer(self, *, as_heading: str | None = None) -> None:
         if not self._buffer:
             return
-        text = unescape("".join(self._buffer))
+        text = "".join(self._buffer)
         text = re.sub(r"[ \t]+\n", "\n", text)
         text = re.sub(r"\n{3,}", "\n\n", text)
         text = re.sub(r" +", " ", text).strip()
