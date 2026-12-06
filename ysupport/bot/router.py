@@ -29,8 +29,8 @@ def is_probable_wallet_address(text: str) -> bool:
     q = text.lower()
     if not is_message_primarily_address(q):
         return False
-    vault_hints = ["vault", "strategy", "contract", "vault address", "vault addr"]
-    wallet_hints = ["wallet", "my address", "my wallet", "my account", "for my wallet", "my acct"]
+    vault_hints = ("vault", "strategy", "contract")
+    wallet_hints = ("wallet", "my address", "my account", "my acct")
     if any(hint in q for hint in vault_hints):
         return False
     return any(hint in q for hint in wallet_hints)

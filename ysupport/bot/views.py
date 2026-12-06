@@ -118,7 +118,34 @@ async def stop_ticket_for_manual_support(channel_id: int) -> bool:
     return True
 
 
+def _build_disabled_view(message: discord.Message | None) -> View | None:
+    if not message:
+        return None
+    view_to_disable = View.from_message(message)
+    if not view_to_disable:
+        return None
+    for child_button in view_to_disable.children:
+        if isinstance(child_button, Button):
+            child_button.disabled = True
+    return view_to_disable
+
+
+async def _send_followup_or_channel(
+    interaction: discord.Interaction,
+    text: str,
+    *,
+    ephemeral: bool,
+) -> None:
+    try:
+        await interaction.followup.send(text, ephemeral=ephemeral, suppress_embeds=True)
+    except Exception:
+        if interaction.channel:
+            await interaction.channel.send(text, suppress_embeds=True)
+
+
 class _TicketOwnerView(View):
+    allow_staff: bool = False
+
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         channel_id = interaction.channel_id
         if channel_id is not None:
@@ -128,16 +155,29 @@ class _TicketOwnerView(View):
             if channel_id is not None
             else None
         )
-        if owner_user_id is not None and interaction.user.id == owner_user_id:
+        if (owner_user_id is not None and interaction.user.id == owner_user_id) or (
+            self.allow_staff and is_ticket_support_staff(interaction.user)
+        ):
             return True
-        message = (
-            "Only the ticket owner can use these controls."
-            if owner_user_id is not None
-            else (
-                "I couldn't verify the ticket owner yet. Send one message in this "
-                "ticket, then try the button again."
+        if self.allow_staff:
+            message = (
+                "Only the ticket owner or support team can stop the bot."
+                if owner_user_id is not None
+                else (
+                    "I couldn't verify the ticket owner yet. Send one message in this "
+                    "ticket, then try the button again. Support team members can still "
+                    "use this control."
+                )
             )
-        )
+        else:
+            message = (
+                "Only the ticket owner can use these controls."
+                if owner_user_id is not None
+                else (
+                    "I couldn't verify the ticket owner yet. Send one message in this "
+                    "ticket, then try the button again."
+                )
+            )
         if not interaction.response.is_done():
             await interaction.response.send_message(message, ephemeral=True)
         return False
@@ -186,11 +226,8 @@ class InitialInquiryView(_TicketOwnerView):
 
     async def _disable_category_buttons(self, interaction: discord.Interaction) -> None:
         try:
-            view_to_disable = View.from_message(interaction.message)
+            view_to_disable = _build_disabled_view(interaction.message)
             if view_to_disable:
-                for child_button in view_to_disable.children:
-                    if isinstance(child_button, Button):
-                        child_button.disabled = True
                 await interaction.edit_original_response(view=view_to_disable)
         except Exception as e:
             logging.warning(f"Could not disable initial inquiry buttons in {interaction.channel_id} on message {interaction.message.id if interaction.message else 'Unknown'}: {e}")
@@ -234,35 +271,10 @@ class InitialInquiryView(_TicketOwnerView):
 
 
 class StopBotView(_TicketOwnerView):
+    allow_staff = True
+
     def __init__(self, *, timeout=None):
         super().__init__(timeout=timeout)
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        channel_id = interaction.channel_id
-        if channel_id is not None:
-            hydrate_ticket_state(channel_id)
-        owner_user_id = (
-            ticket_owner_user_id_by_channel.get(channel_id)
-            if channel_id is not None
-            else None
-        )
-        if (
-            owner_user_id is not None
-            and interaction.user.id == owner_user_id
-        ) or is_ticket_support_staff(interaction.user):
-            return True
-        message = (
-            "Only the ticket owner or support team can stop the bot."
-            if owner_user_id is not None
-            else (
-                "I couldn't verify the ticket owner yet. Send one message in this "
-                "ticket, then try the button again. Support team members can still "
-                "use this control."
-            )
-        )
-        if not interaction.response.is_done():
-            await interaction.response.send_message(message, ephemeral=True)
-        return False
 
     @button(label="Stop Bot", style=discord.ButtonStyle.secondary, custom_id="stop_bot_button")
     async def stop_button_callback(self, interaction: discord.Interaction, button: Button):
@@ -276,41 +288,26 @@ class StopBotView(_TicketOwnerView):
         stopped_durably = await stop_ticket_for_manual_support(channel_id)
 
         if not stopped_durably:
-            failure_message = (
+            await _send_followup_or_channel(
+                interaction,
                 "The bot stopped, but I couldn't save that setting for a restart. "
-                "Please try Stop Bot again."
+                "Please try Stop Bot again.",
+                ephemeral=True,
             )
-            try:
-                await interaction.followup.send(
-                    failure_message,
-                    ephemeral=True,
-                    suppress_embeds=True,
-                )
-            except Exception:
-                if interaction.channel:
-                    await interaction.channel.send(
-                        failure_message,
-                        suppress_embeds=True,
-                    )
             return
 
         try:
-            if interaction.message:
-                disabled_view = View.from_message(interaction.message)
-                if disabled_view:
-                    for child_button in disabled_view.children:
-                        if isinstance(child_button, Button):
-                            child_button.disabled = True
-                    await interaction.message.edit(view=disabled_view)
-                    logging.info(f"Disabled Stop Bot button on message {interaction.message.id}")
+            disabled_view = _build_disabled_view(interaction.message)
+            if disabled_view and interaction.message:
+                await interaction.message.edit(view=disabled_view)
+                logging.info(f"Disabled Stop Bot button on message {interaction.message.id}")
         except discord.HTTPException as e:
             logging.warning(f"Could not disable Stop Bot button on message {interaction.message.id if interaction.message else 'Unknown'}: {e.status} {e.text}")
         except Exception as e:
             logging.error(f"Unexpected error disabling Stop Bot button on message {interaction.message.id if interaction.message else 'Unknown'}: {e}", exc_info=True)
 
-        confirmation_message = "Support bot stopped for this channel. ySupport contributors are available for further inquiries."
-        try:
-            await interaction.followup.send(confirmation_message, ephemeral=False, suppress_embeds=True)
-        except Exception:
-            if interaction.channel:
-                await interaction.channel.send(confirmation_message, suppress_embeds=True)
+        await _send_followup_or_channel(
+            interaction,
+            "Support bot stopped for this channel. ySupport contributors are available for further inquiries.",
+            ephemeral=False,
+        )

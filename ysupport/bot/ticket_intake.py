@@ -1,8 +1,8 @@
+import asyncio
 from dataclasses import dataclass, field
 
 from ysupport.bot.bot_behavior import is_wallet_first_data_intent
 from ysupport.bot.router import (
-    is_message_primarily_address,
     is_probable_wallet_address,
     is_wallet_confirmation,
     is_wallet_rejection,
@@ -55,6 +55,14 @@ class TicketTurnInputPreparation:
     ack_messages: list[str] = field(default_factory=list)
 
 
+_DATA_INTENTS = frozenset({
+    "data_deposit_check",
+    "data_withdrawal_flow_start",
+    "data_vault_search",
+    "data_deposits_withdrawals_start",
+})
+
+
 def canonicalize_current_user_message(
     aggregated_text: str,
     run_context: BotRunContext,
@@ -62,16 +70,9 @@ def canonicalize_current_user_message(
 ) -> str:
     if not resolved_wallet:
         return aggregated_text
-    if run_context.initial_button_intent in {
-        "data_deposit_check",
-        "data_withdrawal_flow_start",
-        "data_vault_search",
-        "data_deposits_withdrawals_start",
-    }:
+    if run_context.initial_button_intent in _DATA_INTENTS:
         return resolved_wallet
-    if is_message_primarily_address(aggregated_text) and is_probable_wallet_address(
-        aggregated_text
-    ):
+    if is_probable_wallet_address(aggregated_text):
         return resolved_wallet
     return aggregated_text
 
@@ -145,12 +146,7 @@ async def prepare_ticket_turn_input(
         else pending_wallet_confirmation_by_channel
     )
     intent = run_context.initial_button_intent
-    is_data_intent = intent in {
-        "data_deposit_check",
-        "data_withdrawal_flow_start",
-        "data_vault_search",
-        "data_deposits_withdrawals_start",
-    }
+    is_data_intent = intent in _DATA_INTENTS
     wallet_first_data_intent = is_wallet_first_data_intent(intent)
     preparation = TicketTurnInputPreparation(current_user_content=aggregated_text)
 
@@ -201,15 +197,15 @@ async def prepare_ticket_turn_input(
         extracted_address_or_ens = (
             yearn_targets.extract_address_or_ens(aggregated_text) or aggregated_text
         )
-    elif is_message_primarily_address(aggregated_text) and is_probable_wallet_address(
-        aggregated_text
-    ):
+    elif is_probable_wallet_address(aggregated_text):
         extracted_address_or_ens = aggregated_text
 
     if not extracted_address_or_ens:
         return preparation
 
-    parsed_address = chain_access.resolve_ens_name(extracted_address_or_ens)
+    parsed_address = await asyncio.to_thread(
+        chain_access.resolve_ens_name, extracted_address_or_ens
+    )
     if not parsed_address:
         return preparation
 

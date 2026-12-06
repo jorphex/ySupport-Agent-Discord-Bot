@@ -132,7 +132,7 @@ class _DiscordProgressReporter:
 
 def _ticket_debounce_seconds(channel_id: int, run_context: BotRunContext) -> int:
     if (
-        run_context.initial_button_intent == "bug_report"
+        run_context.initial_button_intent == "investigate_issue"
         or channel_id in bug_report_debounce_channels
     ):
         return config.BUG_REPORT_COOLDOWN_SECONDS
@@ -196,23 +196,26 @@ async def _refresh_discord_attachment_urls(
             continue
         indexes_by_message.setdefault(source_message_id, []).append(index)
 
-    for source_message_id, indexes in indexes_by_message.items():
-        try:
-            source_message = await channel.fetch_message(source_message_id)
-        except Exception as exc:
+    message_ids = list(indexes_by_message)
+    fetched = await asyncio.gather(
+        *(channel.fetch_message(msg_id) for msg_id in message_ids),
+        return_exceptions=True,
+    )
+    for source_message_id, source_message in zip(message_ids, fetched):
+        if isinstance(source_message, BaseException):
             logging.warning(
-                "Could not refresh Discord attachment URLs from message %s in channel %s.",
+                "Could not refresh Discord attachment URLs from message %s in channel %s: %s",
                 source_message_id,
                 channel.id,
-                exc_info=True,
+                source_message,
             )
-            if current_only and not isinstance(exc, discord.NotFound):
-                raise
+            if current_only and not isinstance(source_message, discord.NotFound):
+                raise source_message
             continue
         current_by_id = {
             str(attachment.id): attachment for attachment in source_message.attachments
         }
-        for index in indexes:
+        for index in indexes_by_message[source_message_id]:
             current = current_by_id.get(str(refreshed[index].get("attachment_id")))
             if current is None:
                 continue
@@ -566,15 +569,6 @@ async def _run_internal_instruction_turn(
         if current_history_override is not None
         else list(conversation_threads.get(channel_id, []))
     )
-    if (
-        current_history_override is None
-        and not current_history
-        and isinstance(channel, discord.TextChannel)
-    ):
-        current_history = await _build_recent_channel_history_fallback(
-            channel,
-            exclude_message_id=-1,
-        )
     input_list: List[TResponseInputItem] = current_history + [
         {"role": "system", "content": instruction_text},
         {"role": "user", "content": prompt_text},
@@ -755,27 +749,6 @@ def _classify_ticket_message_action(
     return "ignore"
 
 
-async def _build_recent_channel_history_fallback(
-    channel: discord.TextChannel,
-    *,
-    exclude_message_id: int,
-    limit: int = 12,
-) -> List[TResponseInputItem]:
-    history: List[TResponseInputItem] = []
-    messages = [
-        message async for message in channel.history(limit=limit, oldest_first=True)
-    ]
-    for message in messages:
-        if message.id == exclude_message_id:
-            continue
-        content = _message_text_for_turn(message)
-        if not content:
-            continue
-        role = "assistant" if message.author.bot else "user"
-        history.append({"role": role, "content": content})
-    return history
-
-
 async def _build_staff_summon_history(
     channel: discord.TextChannel,
     *,
@@ -840,6 +813,3 @@ async def _build_staff_summon_history(
         selected_images = [item for index, item in user_images if index >= offset] + reference_images
         attachments.extend(selected_images[-4:])
     return recent_history
-
-
-# Discord Bot Implementation

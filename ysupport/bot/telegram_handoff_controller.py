@@ -273,16 +273,14 @@ class TelegramHandoffController:
             return
         if not self._can_deliver_handoff(matched_channel_id, matched_notice):
             return
+        if not isinstance(telegram_message_id, int):
+            return
         if not is_substantive_team_reply(text):
             await send_telegram_message(
                 chat_id=chat_id,
                 message_text=build_vague_team_reply_feedback(),
-                reply_to_message_id=telegram_message_id
-                if isinstance(telegram_message_id, int)
-                else None,
+                reply_to_message_id=telegram_message_id,
             )
-            return
-        if not isinstance(telegram_message_id, int):
             return
 
         if not mark_team_handoff_notice_pending_delivery(

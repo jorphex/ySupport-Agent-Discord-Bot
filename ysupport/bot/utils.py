@@ -36,13 +36,6 @@ def split_long_message(text: str) -> list[str]:
 
     if current_chunk:
         chunks.append(current_chunk)
-
-    if len(chunks) == 1 and len(chunks[0]) > config.MAX_DISCORD_MESSAGE_LENGTH:
-        logging.warning("Message splitting resulted in a single chunk still exceeding limit. Truncating.")
-        return [chunks[0][:config.MAX_DISCORD_MESSAGE_LENGTH - 3] + "..."]
-    if not chunks:
-        logging.warning("Message splitting resulted in zero chunks for long message.")
-        return [text[:config.MAX_DISCORD_MESSAGE_LENGTH - 3] + "..."]
     return chunks
 
 
@@ -60,24 +53,16 @@ async def send_long_message(
         if len(text) > config.MAX_DISCORD_MESSAGE_LENGTH:
             raise ValueError("A tracked Discord reply must fit in one message.")
         reply_kwargs.update(nonce=nonce, allowed_mentions=discord.AllowedMentions.none())
-    if len(text) <= config.MAX_DISCORD_MESSAGE_LENGTH:
-        if isinstance(target, discord.Message):
-            await target.reply(text, view=view, suppress_embeds=True)
-        else:
-            await target.send(text, view=view, suppress_embeds=True, **reply_kwargs)
-        return
 
     chunks = split_long_message(text)
-    first_message = True
-
-    for chunk in chunks:
-        if first_message:
+    channel = target.channel if isinstance(target, discord.Message) else target
+    for idx, chunk in enumerate(chunks):
+        if idx == 0:
             if isinstance(target, discord.Message):
                 await target.reply(chunk, view=view, suppress_embeds=True)
             else:
                 await target.send(chunk, view=view, suppress_embeds=True, **reply_kwargs)
-            first_message = False
         else:
-            channel = target.channel if isinstance(target, discord.Message) else target
             await channel.send(chunk, suppress_embeds=True, **reply_kwargs)
-        await asyncio.sleep(0.3)
+        if idx < len(chunks) - 1:
+            await asyncio.sleep(0.3)

@@ -190,7 +190,7 @@ class PublicHandoffs:
         finally:
             if not saved:
                 await handoff.retire_handoff_notice(chat_id=notice.chat_id, message_id=notice.message_id,
-                    fallback_message_text=handoff._replace_handoff_footer(notice.message_text,
+                    fallback_message_text=handoff.replace_handoff_footer(notice.message_text,
                         "<i>Handoff unavailable. Handle this concern in Discord.</i>"))
 
     def _current(self, record):
@@ -487,7 +487,7 @@ class PublicHandoffs:
         if not self._owns(record) or record.status != "failed":
             return
         if await handoff.edit_handoff_notice(chat_id=record.telegram_chat_id, message_id=record.telegram_message_id,
-                message_text=handoff._replace_handoff_footer(record.message_text,
+                message_text=handoff.replace_handoff_footer(record.message_text,
                     "<i>Delivery needs manual review. Check the linked Discord conversation before replying there. "
                     "Dismiss this handoff when handled.</i>"), dismiss_enabled=True):
             if self._owns(record) and record.status == "failed":
@@ -507,7 +507,7 @@ class PublicHandoffs:
                 fallback_message_text=handoff.build_dismissed_handoff_notice(record.message_text))
         else:
             text = (handoff.build_closed_handoff_notice(record.message_text) if record.response_id is not None
-                else handoff._replace_handoff_footer(record.message_text, "<i>Already addressed in Discord. Replies closed.</i>"))
+                else handoff.replace_handoff_footer(record.message_text, "<i>Already addressed in Discord. Replies closed.</i>"))
             closed = await handoff.edit_handoff_notice(chat_id=record.telegram_chat_id,
                 message_id=record.telegram_message_id, message_text=text, missing_ok=True)
         if closed and self._owns(record) and record.status == status and state._safe_unlink(self._record_path(record)):

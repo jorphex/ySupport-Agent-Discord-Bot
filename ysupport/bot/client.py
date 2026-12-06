@@ -810,9 +810,7 @@ class TicketBot(discord.Client):
                         reference=discord.MessageReference(message_id=message.reference.message_id,
                             channel_id=message.channel.id, fail_if_not_exists=True))
                     stats.record_reply("public_replies", discord.utils.snowflake_time(message.id))
-                    if handoff_sent:
-                        clear_public_conversation(original_author_id)
-                    else:
+                    if not handoff_sent:
                         public_conversations[original_author_id] = next_conversation
                         persist_public_conversation(original_author_id)
                         logging.info(
@@ -862,7 +860,6 @@ class TicketBot(discord.Client):
         except Exception as e:
             logging.error(f"Error handling public trigger for message {message.id}: {e}", exc_info=True)
             if original_author_id is not None and not preserve_public_state_on_error:
-                public_conversations.pop(original_author_id, None)
                 clear_public_conversation(original_author_id)
             if original_message is not None:
                 try:
