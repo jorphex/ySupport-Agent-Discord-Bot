@@ -25,7 +25,7 @@ USER 10001:10001
 
 EXPOSE 8001
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD ["python", "-c", "import sys, urllib.error, urllib.request\ntry:\n urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8001/mcp', method='POST'), timeout=3)\nexcept urllib.error.HTTPError as exc:\n sys.exit(0 if exc.code == 401 else 1)\nexcept OSError:\n sys.exit(1)\nsys.exit(1)"]
+HEALTHCHECK --interval=180s --timeout=5s --start-period=15s --start-interval=5s --retries=3 \
+    CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/${MCP_PORT:-8001} && printf 'GET /health HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n' >&3 && read -r -t 3 status <&3 && [[ $status == *' 200 '* ]]"]
 
 CMD ["python", "-m", "ysupport.integrations.mcp_server"]

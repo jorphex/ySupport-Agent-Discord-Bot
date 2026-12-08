@@ -1,14 +1,18 @@
 # mcp_server.py
+import asyncio
 import hmac
 import logging
 import os
 from typing import Annotated, Any, Literal
 
+import uvicorn
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import Field
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse
 
 from ysupport import config
 from ysupport.retrieval import docs_repo_tools
@@ -41,13 +45,64 @@ class _StaticBearerTokenVerifier:
         )
 
 
+class _HealthcheckAccessLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        return not (
+            isinstance(args, tuple)
+            and len(args) >= 5
+            and args[2] == "/health"
+            and args[4] == 200
+        )
+
+
+class _EventDrivenUvicornServer(uvicorn.Server):
+    """Avoid uvicorn's default 10 Hz asyncio.sleep(0.1) polling loop while idle."""
+
+    def __init__(self, config: uvicorn.Config) -> None:
+        self._should_exit = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._exit_event: asyncio.Event | None = None
+        super().__init__(config)
+
+    @property
+    def should_exit(self) -> bool:
+        return self._should_exit
+
+    @should_exit.setter
+    def should_exit(self, value: bool) -> None:
+        self._should_exit = value
+        if value and self._loop is not None and self._exit_event is not None:
+            try:
+                self._loop.call_soon_threadsafe(self._exit_event.set)
+            except RuntimeError:
+                pass
+
+    async def main_loop(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._exit_event = asyncio.Event()
+        if await self.on_tick(0):
+            return
+        while not self.should_exit:
+            await self._exit_event.wait()
+            if self.should_exit:
+                break
+            self._exit_event.clear()
+
+
+def _install_healthcheck_access_log_filter() -> None:
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _HealthcheckAccessLogFilter) for f in access_logger.filters):
+        access_logger.addFilter(_HealthcheckAccessLogFilter())
+
+
 def _build_mcp_server(
     *,
     host: str,
     port: int,
     api_key: str | None,
 ) -> FastMCP:
-    return FastMCP(
+    server = FastMCP(
         "ySupport",
         host=host,
         port=port,
@@ -61,6 +116,12 @@ def _build_mcp_server(
             required_scopes=[_MCP_AUTH_SCOPE],
         ),
     )
+
+    @server.custom_route("/health", methods=["GET"])
+    async def healthcheck(_request: Request) -> PlainTextResponse:
+        return PlainTextResponse("ok")
+
+    return server
 
 
 mcp = _build_mcp_server(
@@ -696,5 +757,27 @@ async def support_dashboard_flex(
         return f"Error querying Flex data: {str(exc)}"
 
 
+def _run_mcp_server(server: FastMCP, transport: str) -> None:
+    if transport == "streamable-http":
+        starlette_app = server.streamable_http_app()
+    elif transport == "sse":
+        starlette_app = server.sse_app()
+    else:
+        server.run(transport=transport)
+        return
+
+    # date_header=False avoids serving a stale startup timestamp without a 1 Hz tick.
+    uvicorn_config = uvicorn.Config(
+        starlette_app,
+        host=server.settings.host,
+        port=server.settings.port,
+        log_level=server.settings.log_level.lower(),
+        date_header=False,
+    )
+    _install_healthcheck_access_log_filter()
+    uvicorn_server = _EventDrivenUvicornServer(uvicorn_config)
+    asyncio.run(uvicorn_server.serve())
+
+
 if __name__ == "__main__":
-    mcp.run(transport=os.getenv("MCP_TRANSPORT", "sse"))
+    _run_mcp_server(mcp, os.getenv("MCP_TRANSPORT", "sse"))
