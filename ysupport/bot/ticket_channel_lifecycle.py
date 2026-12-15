@@ -8,7 +8,11 @@ import discord
 
 from ysupport import config, stats
 from ysupport.bot.discord_support_runtime import _detect_ticket_owner_user_id
-from ysupport.integrations.handoff import build_archived_handoff_notice, edit_handoff_notice
+from ysupport.integrations.handoff import (
+    build_archived_handoff_notice,
+    build_dismissed_handoff_notice,
+    edit_handoff_notice,
+)
 from ysupport.bot.state import (
     cancel_handoff_delivery,
     cancel_pending_ticket_task,
@@ -107,13 +111,14 @@ async def clear_deleted_ticket_channel(channel: discord.abc.GuildChannel) -> Non
     await cancel_handoff_delivery(channel.id)
     stats.forget_ticket(channel.id)
     if notice is not None:
+        text = (build_dismissed_handoff_notice(notice.message_text or "")
+                if notice.status == "dismissed_pending_edit"
+                else build_archived_handoff_notice(notice.message_text or "Ticket closed. Replies disabled."))
         try:
             await edit_handoff_notice(
                 chat_id=notice.telegram_chat_id,
                 message_id=notice.telegram_message_id,
-                message_text=build_archived_handoff_notice(
-                    notice.message_text or "Ticket closed. Replies disabled."
-                ),
+                message_text=text,
             )
         except Exception:
             logging.warning(

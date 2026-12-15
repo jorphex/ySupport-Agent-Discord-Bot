@@ -45,6 +45,7 @@ from ysupport.execution.transport import TicketExecutionTransportRequest
 class TelegramHttpFixture:
     def __init__(self, *, held_method="editMessageText", held_text=None, fail=False,
                  summary_error=False, summary_output=None):
+        self.held_method, self.held_text = held_method, held_text
         self.entered, self.release, self.finished = (threading.Event() for _ in range(3))
         self.requests, self.applied = [], []
         self.fail_methods = set()
@@ -62,7 +63,8 @@ class TelegramHttpFixture:
                 payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 fixture.requests.append((method, payload))
                 request_index = len(fixture.requests)
-                held = method == held_method and (held_text is None or payload.get("text") == held_text)
+                held = method == fixture.held_method and (
+                    fixture.held_text is None or payload.get("text") == fixture.held_text)
                 if held:
                     fixture.entered.set()
                     released = fixture.release.wait(8)
@@ -140,9 +142,12 @@ async def verify_terminal_notice(*, status, fail, stop=False):
     notice = state.TeamHandoffNotice(telegram_chat_id="123", telegram_message_id=channel.id,
         reason="HTTP fixture", message_text="Ticket needs a team reply", status=status,
         pending_reply_text="The issue is fixed.")
-    held_text = (handoff.build_pending_delivery_handoff_notice(notice.message_text)
-        if status == "pending_delivery" else handoff.build_closed_handoff_notice(notice.message_text))
-    archived_text = handoff.build_archived_handoff_notice(notice.message_text)
+    if status == "dismissed_pending_edit":
+        held_text = archived_text = handoff.build_dismissed_handoff_notice(notice.message_text)
+    else:
+        held_text = (handoff.build_pending_delivery_handoff_notice(notice.message_text)
+            if status == "pending_delivery" else handoff.build_closed_handoff_notice(notice.message_text))
+        archived_text = handoff.build_archived_handoff_notice(notice.message_text)
     terminal_method = "deleteMessage" if stop else "editMessageText"
 
     def is_terminal(method, payload):
@@ -171,7 +176,7 @@ async def verify_terminal_notice(*, status, fail, stop=False):
             await asyncio.sleep(.05)
             queued.cancel()
             queued_result, = await asyncio.gather(queued, return_exceptions=True)
-            terminal_overtook = any(is_terminal(method, payload) for method, payload in http.requests)
+            terminal_overtook = any(is_terminal(method, payload) for method, payload in http.requests[1:])
             http.release.set()
             await asyncio.wait_for(asyncio.gather(deletion, closing), timeout=3)
             await eventually(http.finished.is_set)
@@ -790,9 +795,18 @@ async def verify_handoff_presentation(*, public=True, metadata=True, summary_fai
                         await bot.telegram_handoffs._handle_telegram_handoff_update({"callback_query": {
                             "id": "dismiss-fixture", "data": "dismiss_handoff", "message": {
                                 "message_id": saved.telegram_message_id, "chat": {"id": 123}}}})
-                        assert channel_id not in state.team_handoff_notice_by_channel
+                        await eventually(lambda: channel_id not in state.team_handoff_notice_by_channel)
                         assert channel_id in state.stopped_channels
-                        assert any(method == "deleteMessage" for method, _ in http.requests)
+                    assert not any(method == "deleteMessage" for method, _ in http.requests)
+                    edits = [payload for method, payload in http.applied if method == "editMessageText"
+                             and payload["message_id"] == saved.telegram_message_id]
+                    assert edits[-1]["text"] == handoff.build_dismissed_handoff_notice(notice)
+                    assert edits[-1]["reply_markup"] == {"inline_keyboard": []}
+                    assert "Telegram replies are closed" in edits[-1]["text"]
+                    await bot.telegram_handoffs._handle_telegram_handoff_update({"message": {
+                        "message_id": 9876, "chat": {"id": 123}, "reply_to_message": {
+                            "message_id": saved.telegram_message_id}, "text": "Send this late reply to Discord."}})
+                    assert len(executor.calls) == 1
                     return {"notice": notice, "findings_reached_summary_model": True, "verified_evidence_in_notice": not public,
                         "summary_fallback": summary_failure, "source_metadata_present": metadata,
                         "public_context_saved_and_dismissed" if public else "ticket_dismissal_preserved": True}
@@ -846,7 +860,8 @@ async def verify_ordinary_staff_path(*, summon):
 async def main(artifact):
     report = {"ok": False, "recorded_at_utc": datetime.now(timezone.utc).isoformat(), "scenarios": {}}
     for status, fail, stop in (("pending_delivery", False, False), ("pending_delivery", True, False),
-                              ("delivered_pending_close", False, False), ("pending_delivery", False, True)):
+                              ("delivered_pending_close", False, False), ("pending_delivery", False, True),
+                              ("dismissed_pending_edit", False, False)):
         name = status + ("_http_error" if fail else "_stop" if stop else "")
         try:
             report["scenarios"][name] = {"ok": True, **await verify_terminal_notice(status=status, fail=fail, stop=stop)}

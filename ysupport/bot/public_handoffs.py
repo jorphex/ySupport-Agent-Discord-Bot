@@ -26,8 +26,8 @@ from ysupport.integrations import handoff
 
 
 _NO_UPDATE = "[NO_PUBLIC_UPDATE]"
-_STATUSES = {"activating", "open", "pending_delivery", "posting", "failed", "delivered_pending_close", "dismissed"}
-_TERMINAL = {"delivered_pending_close", "dismissed"}
+_TERMINAL = {"delivered_pending_close", "dismissed", "dismissed_pending_edit"}
+_STATUSES = {"activating", "open", "pending_delivery", "posting", "failed"} | _TERMINAL
 
 
 class PublicHandoffRegistrationPending(Exception):
@@ -194,7 +194,7 @@ class PublicHandoffs:
                         "<i>Handoff unavailable. Handle this concern in Discord.</i>"))
 
     def _current(self, record):
-        return self._owns(record) and record.status not in {"dismissed", "failed"}
+        return self._owns(record) and record.status not in {"dismissed", "dismissed_pending_edit", "failed"}
 
     async def handle(self, update: dict[str, Any]) -> bool:
         callback = update.get("callback_query")
@@ -223,9 +223,11 @@ class PublicHandoffs:
         if callback is not None:
             if callback.get("data") != handoff.DISMISS_HANDOFF_CALLBACK_DATA:
                 return False
-            if record.status not in {"activating", "open", "failed"}:
+            if record.status in {"dismissed", "dismissed_pending_edit"}:
+                text = "This handoff is already dismissed."
+            elif record.status not in {"activating", "open", "failed"}:
                 text = "This handoff already has an accepted reply."
-            elif await self.discard_message(record.message_id, close_notice=False):
+            elif await self.discard_message(record.message_id, dismissed=True):
                 stats.record("public_handoff_dismissed")
                 text = "Handoff dismissed. Handle this concern in Discord."
             else:
@@ -246,14 +248,15 @@ class PublicHandoffs:
             raise RuntimeError("Could not persist the accepted public handoff reply.")
         return True
 
-    async def discard_message(self, message_id: int, *, close_notice=True) -> bool:
+    async def discard_message(self, message_id: int, *, dismissed=False) -> bool:
         if message_id in self.sources:
             self.sources[message_id].deleted = True
         record = self.records.get(message_id)
         if record is None:
             return True
         old_status, old_history, old_attachments, old_reply = record.status, record.history, record.attachments, record.pending_reply_text
-        record.status, record.history, record.attachments, record.pending_reply_text = "dismissed", [], [], None
+        record.status = "dismissed_pending_edit" if dismissed else "dismissed"
+        record.history, record.attachments, record.pending_reply_text = [], [], None
         if not self._save(record):
             record.status, record.history, record.attachments, record.pending_reply_text = old_status, old_history, old_attachments, old_reply
             return False
@@ -263,7 +266,7 @@ class PublicHandoffs:
             await asyncio.gather(task, return_exceptions=True)
         if self.records.get(record.message_id) is record:
             state._reset_codex_session(f"public_handoff:{record.message_id}")
-        if close_notice:
+        if not dismissed:
             await self._close(record)
         return True
 
@@ -501,13 +504,17 @@ class PublicHandoffs:
         if not self._save(record):
             return
         stats.settle_handoff_outcome(record.delivery_nonce)
-        if record.status == "dismissed":
+        if status == "dismissed":
             closed = await handoff.retire_handoff_notice(chat_id=record.telegram_chat_id,
                 message_id=record.telegram_message_id,
                 fallback_message_text=handoff.build_dismissed_handoff_notice(record.message_text))
         else:
-            text = (handoff.build_closed_handoff_notice(record.message_text) if record.response_id is not None
-                else handoff.replace_handoff_footer(record.message_text, "<i>Already addressed in Discord. Replies closed.</i>"))
+            if status == "dismissed_pending_edit":
+                text = handoff.build_dismissed_handoff_notice(record.message_text)
+            elif record.response_id is not None:
+                text = handoff.build_closed_handoff_notice(record.message_text)
+            else:
+                text = handoff.replace_handoff_footer(record.message_text, "<i>Already addressed in Discord. Replies closed.</i>")
             closed = await handoff.edit_handoff_notice(chat_id=record.telegram_chat_id,
                 message_id=record.telegram_message_id, message_text=text, missing_ok=True)
         if closed and self._owns(record) and record.status == status and state._safe_unlink(self._record_path(record)):

@@ -174,7 +174,7 @@ def build_archived_handoff_notice(original_notice: str) -> str:
 def build_dismissed_handoff_notice(original_notice: str) -> str:
     return _replace_handoff_footer(
         original_notice,
-        "<i>Dismissed. Handle in Discord.</i>",
+        "<i>Dismissed. Telegram replies are closed. Continue in Discord.</i>",
     )
 
 

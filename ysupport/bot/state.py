@@ -25,6 +25,7 @@ TeamHandoffNoticeStatus = Literal[
     "posting",
     "review",
     "delivered_pending_close",
+    "dismissed_pending_edit",
 ]
 InvestigationMode = Literal[
     "idle",
@@ -621,7 +622,9 @@ def clear_ticket_channel_state(
     pending_wallet_confirmation_by_channel.pop(channel_id, None)
     last_bot_reply_ts_by_channel.pop(channel_id, None)
     ticket_owner_user_id_by_channel.pop(channel_id, None)
-    team_handoff_notice_by_channel.pop(channel_id, None)
+    notice = team_handoff_notice_by_channel.get(channel_id)
+    if not (keep_stopped and notice is not None and notice.status == "dismissed_pending_edit"):
+        team_handoff_notice_by_channel.pop(channel_id, None)
     channels_awaiting_initial_button_press.discard(channel_id)
     pending_business_redirects.pop(channel_id, None)
     initial_ticket_prompt_by_channel.pop(channel_id, None)
@@ -708,7 +711,7 @@ def remember_team_handoff_followup(
     history_item: TResponseInputItem | None = None,
 ) -> None:
     notice = team_handoff_notice_by_channel.get(channel_id)
-    if notice is None:
+    if notice is None or notice.status == "dismissed_pending_edit":
         return
     if history_item is not None:
         history = conversation_threads.setdefault(channel_id, [])

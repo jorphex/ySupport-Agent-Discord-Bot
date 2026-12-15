@@ -32,6 +32,7 @@ from ysupport.execution.codex_support_endpoint import CodexSupportTicketExecutio
 from ysupport.execution.executor import TransportTicketInvestigationExecutor
 from ysupport.execution.json_endpoint import JsonEndpointTicketExecutionTransport
 from ysupport.execution import codex_support_attachments
+from ysupport.integrations import handoff
 
 
 MODEL = '''import json,os,sys,uuid,time
@@ -128,10 +129,10 @@ class Channel(_FakeDiscordChannel):
 
 
 class Workflow:
-    def __init__(self, root, *, held_method=None):
+    def __init__(self, root):
         self.root, self.channel, self.bots = root, Channel(), []
         self.channel.session_root = root / 'sessions'
-        self.http = TelegramHttpFixture(held_method=held_method)
+        self.http = TelegramHttpFixture(held_method=None)
         (root / "model.py").write_text(MODEL)
 
     def __enter__(self):
@@ -207,7 +208,7 @@ class Workflow:
 
 
 async def verify(root, mode):
-    with Workflow(root, held_method='deleteMessage' if mode == 'slow_dismissal' else None) as w:
+    with Workflow(root) as w:
         bot = w.bot()
         try:
             if mode == 'snapshot_failure':
@@ -249,9 +250,13 @@ async def verify(root, mode):
                 assert w.channel.id not in state.stopped_channels and not w.channel.answers
                 return {'bulk_thread_and_channel_deletion_cleaned_pending_context': True}
             if mode == 'slow_dismissal':
+                w.http.held_method = 'editMessageText'
+                w.http.held_text = handoff.build_dismissed_handoff_notice(record.message_text)
                 await asyncio.wait_for(w.dismiss(bot, record), timeout=1)
                 await eventually(w.http.entered.is_set)
-                assert record.status == 'dismissed' and not record.history and not w.http.release.is_set()
+                assert record.status == 'dismissed_pending_edit' and not record.history and not w.http.release.is_set()
+                await w.reply(bot, record)
+                assert not record.pending_reply_text
                 other = await w.trigger(bot, 8300, user=44)
                 await w.reply(bot, public.records[other.id])
                 await eventually(lambda: len(w.channel.answers) == 1)
@@ -259,7 +264,7 @@ async def verify(root, mode):
                 w.http.release.set()
                 await eventually(lambda: not public.records)
                 return {'dismissal_ack_prompt': True, 'independent_concern_delivered_during_cleanup': True}
-            if mode in {'close_already_applied', 'dismiss_already_deleted'}:
+            if mode in {'close_already_applied', 'dismiss_edit_already_applied'}:
                 w.http.enforce_idempotence = True
                 original_unlink = state._safe_unlink
                 with patch.object(state, '_safe_unlink', side_effect=lambda p:
@@ -268,7 +273,7 @@ async def verify(root, mode):
                         await w.reply(bot, record)
                     else:
                         await w.dismiss(bot, record)
-                    await eventually(lambda: record.status in {'delivered_pending_close', 'dismissed'})
+                    await eventually(lambda: record.status in {'delivered_pending_close', 'dismissed_pending_edit'})
                     await eventually(lambda: record.delivery_nonce not in public.active)
                     assert path.exists()
                 await bot.close()
@@ -643,7 +648,6 @@ async def verify_delivery_fix(root, mode):
             record = public.records[source.id]
             path = public.path(source.id)
             if mode == 'terminal_dismissal_overlap':
-                from ysupport.integrations import handoff
                 edit = handoff.edit_handoff_notice
                 posting, canceled = asyncio.Event(), asyncio.Event()
                 async def delayed_failure_notice(**kwargs):
@@ -693,7 +697,6 @@ async def verify_delivery_fix(root, mode):
                     assert public.records.get(source.id) is record and path.exists()
                     assert len(w.requests()) == 2, 'Failed cleanup move lost pending state'
                 elif mode == 'terminal_cleanup_overlap':
-                    from ysupport.integrations import handoff
                     edit = handoff.edit_handoff_notice
                     async def delayed_edit(**kwargs):
                         if kwargs['message_id'] == record.telegram_message_id:
@@ -891,7 +894,7 @@ async def main(artifact):
     modes = ('delivery', 'isolation', 'restart', 'dismissal', 'linked_context', 'skip',
              'generation_failure', 'deleted_source', 'long_answer', 'cancellation', 'close_failure',
              'posting_recovered', 'posting_uncertain', 'snapshot_failure', 'acceptance_failure',
-             'changed_during_synthesis', 'close_already_applied', 'dismiss_already_deleted',
+             'changed_during_synthesis', 'close_already_applied', 'dismiss_edit_already_applied',
              'slow_dismissal', 'failure_notice_retry', 'busy_context', 'deletion_events')
     review_modes = ('stale_worker_retrigger', 'early_reply', 'deleted_during_initial_turn', 'deleted_during_notice',
         'updated_source_image', 'updated_source_image_during_synthesis', 'updated_linked_image',

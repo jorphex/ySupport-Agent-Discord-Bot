@@ -93,7 +93,7 @@ async def stop_ticket_for_manual_support(channel_id: int) -> bool:
         )
         return False
 
-    if handoff_notice is None:
+    if handoff_notice is None or handoff_notice.status == "dismissed_pending_edit":
         return True
 
     retired = await retire_handoff_notice(

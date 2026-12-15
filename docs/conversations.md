@@ -31,8 +31,9 @@ A staff message pauses automatic Discord replies. A substantive response to an
 open Telegram handoff sends one Discord update and closes the handoff. Automatic
 replies stay paused.
 
-**Dismiss** in Telegram retires the handoff. **Stop Bot** in Discord also
-cancels queued or active delivery and releases the execution slot. For one bot
+**Dismiss** keeps the Telegram notice visible, marks it dismissed, and disables
+Telegram replies. **Stop Bot** in Discord cancels queued or active delivery and
+releases the execution slot. For one bot
 reply, staff can use `y:`. It reads the message staff reply to and up to four
 recent user images from ticket history. Staff images carry a separate label.
 
@@ -73,7 +74,7 @@ Delivery, **Dismiss**, or confirmed deletion of the source message or channel
 clears the retained conversation. A temporary or permission error keeps it
 available for review. Notice cleanup retries independently, including on a
 fresh trigger after restart. A confirmed missing notice completes cleanup.
-Use **Dismiss** to retire a pending handoff from Telegram. Older alert-only
-notices require a response in Discord.
+**Dismiss** leaves the notice visible with replies closed. Continue the
+conversation in Discord. Older alert-only notices also require a Discord reply.
 
 See the [runtime and tool reference](reference.md) and [privacy policy](../PRIVACY.md).

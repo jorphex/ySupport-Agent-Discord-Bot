@@ -36,7 +36,7 @@ from tests.ticket_flow_test_support import TicketFlowTestCase
 
 
 class TicketFlowTests(TicketFlowTestCase):
-    async def test_telegram_handoff_dismissal_stops_and_clears_ticket_before_delete(
+    async def test_telegram_handoff_dismissal_stops_and_clears_ticket_before_edit(
         self,
     ) -> None:
         channel_id = 295
@@ -87,7 +87,7 @@ class TicketFlowTests(TicketFlowTestCase):
             },
         }
         callback_answers: list[tuple[str, str]] = []
-        retired_messages: list[tuple[str, int, str]] = []
+        edited_messages: list[tuple[str, int, str]] = []
 
         async def fake_answer_callback(
             *,
@@ -95,31 +95,34 @@ class TicketFlowTests(TicketFlowTestCase):
             message_text: str,
         ) -> bool:
             self.assertIn(channel_id, stopped_channels)
-            self.assertNotIn(channel_id, team_handoff_notice_by_channel)
+            if message_text.startswith("Handoff dismissed"):
+                self.assertEqual(team_handoff_notice_by_channel[channel_id].status, "dismissed_pending_edit")
             await asyncio.sleep(0)
             self.assertTrue(task_cancelled.is_set())
             callback_answers.append((callback_query_id, message_text))
             return True
 
-        async def fake_retire_notice(
+        async def fake_edit_notice(
             *,
             chat_id: str,
             message_id: int,
-            fallback_message_text: str,
+            message_text: str,
+            missing_ok: bool,
         ) -> bool:
+            self.assertTrue(missing_ok)
             self.assertIn(channel_id, stopped_channels)
             self.assertNotIn(channel_id, conversation_threads)
             self.assertNotIn(channel_id, ticket_investigation_jobs)
             self.assertNotIn(channel_id, pending_messages)
             self.assertNotIn(channel_id, pending_attachments_by_channel)
-            self.assertNotIn(channel_id, team_handoff_notice_by_channel)
             persisted = state._read_json(state._TICKET_STATE_DIR / f"{channel_id}.json")
             self.assertIsNotNone(persisted)
             assert persisted is not None
             self.assertTrue(persisted["stopped"])
             self.assertEqual(persisted["stop_reason"], "manual_stop")
-            self.assertIsNone(persisted["team_handoff_notice"])
-            retired_messages.append((chat_id, message_id, fallback_message_text))
+            self.assertEqual(persisted["team_handoff_notice"]["status"], "dismissed_pending_edit")
+            self.assertFalse(persisted["team_handoff_notice"]["followup_attachments"])
+            edited_messages.append((chat_id, message_id, message_text))
             return True
 
         state.mark_ticket_channel_stopped(channel_id, reason="staff_takeover")
@@ -127,13 +130,14 @@ class TicketFlowTests(TicketFlowTestCase):
         try:
             with (
                 patch.object(config, "TELEGRAM_YSUPPORT_CHAT", "123"),
+                patch.object(bot.telegram_handoffs, "_wake_delivery_worker"),
                 patch(
                     'ysupport.bot.telegram_handoff_controller.answer_telegram_callback_query',
                     new=fake_answer_callback,
                 ),
                 patch(
-                    'ysupport.bot.telegram_handoff_controller.retire_handoff_notice',
-                    new=fake_retire_notice,
+                    'ysupport.bot.telegram_handoff_controller.edit_handoff_notice',
+                    new=fake_edit_notice,
                 ),
                 patch('ysupport.bot.state.reset_ticket_codex_session') as reset_session,
                 patch(
@@ -142,6 +146,7 @@ class TicketFlowTests(TicketFlowTestCase):
                 patch('ysupport.bot.telegram_handoff_controller.send_long_message') as send_message,
             ):
                 await bot.telegram_handoffs._handle_telegram_handoff_update(update)
+                await bot.telegram_handoffs._resume_pending_telegram_handoff_replies()
 
                 stopped_channels.discard(channel_id)
                 stop_reasons_by_channel.pop(channel_id, None)
@@ -173,12 +178,12 @@ class TicketFlowTests(TicketFlowTestCase):
                 ],
             )
             self.assertEqual(
-                retired_messages,
+                edited_messages,
                 [
                     (
                         "123",
                         456,
-                        build_dismissed_handoff_notice("Dismissed. Handle in Discord."),
+                        build_dismissed_handoff_notice(""),
                     )
                 ],
             )
@@ -241,13 +246,14 @@ class TicketFlowTests(TicketFlowTestCase):
         try:
             with (
                 patch.object(config, "TELEGRAM_YSUPPORT_CHAT", "123"),
+                patch.object(bot.telegram_handoffs, "_wake_delivery_worker"),
                 patch(
                     'ysupport.bot.telegram_handoff_controller.answer_telegram_callback_query',
                     new=fake_answer_callback,
                 ),
                 patch(
-                    'ysupport.bot.telegram_handoff_controller.retire_handoff_notice'
-                ) as retire_notice,
+                    'ysupport.bot.telegram_handoff_controller.edit_handoff_notice'
+                ) as edit_notice,
                 patch('ysupport.bot.state.reset_ticket_codex_session') as reset_session,
             ):
                 await bot.telegram_handoffs._handle_telegram_handoff_update(
@@ -291,7 +297,7 @@ class TicketFlowTests(TicketFlowTestCase):
                     "This handoff is already closed.",
                 ],
             )
-            retire_notice.assert_not_called()
+            edit_notice.assert_not_called()
             reset_session.assert_not_called()
         finally:
             clear_ticket_channel_state(channel_id, delete_persisted=True)
@@ -330,22 +336,24 @@ class TicketFlowTests(TicketFlowTestCase):
         try:
             with (
                 patch.object(config, "TELEGRAM_YSUPPORT_CHAT", "123"),
+                patch.object(bot.telegram_handoffs, "_wake_delivery_worker"),
                 patch(
                     'ysupport.bot.telegram_handoff_controller.answer_telegram_callback_query',
                     return_value=True,
                 ),
                 patch(
-                    'ysupport.bot.telegram_handoff_controller.retire_handoff_notice',
+                    'ysupport.bot.telegram_handoff_controller.edit_handoff_notice',
                     return_value=False,
-                ) as retire_notice,
-                patch('ysupport.bot.telegram_handoff_controller.logging.warning') as warning,
+                ) as edit_notice,
             ):
                 await bot.telegram_handoffs._handle_telegram_handoff_update(update)
+                await bot.telegram_handoffs._resume_pending_telegram_handoff_replies()
 
-            retire_notice.assert_awaited_once_with(
+            edit_notice.assert_awaited_once_with(
                 chat_id="123",
                 message_id=456,
-                fallback_message_text=build_dismissed_handoff_notice(original_notice),
+                message_text=build_dismissed_handoff_notice(original_notice),
+                missing_ok=True,
             )
             self.assertIn(channel_id, stopped_channels)
             self.assertEqual(stop_reasons_by_channel[channel_id], "manual_stop")
@@ -356,8 +364,7 @@ class TicketFlowTests(TicketFlowTestCase):
             self.assertIsNotNone(persisted)
             assert persisted is not None
             self.assertTrue(persisted["stopped"])
-            self.assertIsNotNone(persisted["team_handoff_notice"])
-            warning.assert_called_once()
+            self.assertEqual(persisted["team_handoff_notice"]["status"], "dismissed_pending_edit")
 
             # Retained cleanup metadata must not become a live handoff again when
             # staff subsequently acknowledges the Discord ticket.
@@ -385,21 +392,23 @@ class TicketFlowTests(TicketFlowTestCase):
 
             with (
                 patch.object(config, "TELEGRAM_YSUPPORT_CHAT", "123"),
+                patch.object(bot.telegram_handoffs, "_wake_delivery_worker"),
                 patch(
                     'ysupport.bot.telegram_handoff_controller.answer_telegram_callback_query',
                     return_value=True,
                 ),
                 patch(
-                    'ysupport.bot.telegram_handoff_controller.retire_handoff_notice',
+                    'ysupport.bot.telegram_handoff_controller.edit_handoff_notice',
                     return_value=True,
-                ) as retry_retire,
+                ) as retry_edit,
             ):
-                await bot.telegram_handoffs._handle_telegram_handoff_update(update)
+                await bot.telegram_handoffs._resume_pending_telegram_handoff_replies()
 
-            retry_retire.assert_awaited_once_with(
+            retry_edit.assert_awaited_once_with(
                 chat_id="123",
                 message_id=456,
-                fallback_message_text=build_dismissed_handoff_notice(original_notice),
+                message_text=build_dismissed_handoff_notice(original_notice),
+                missing_ok=True,
             )
             self.assertNotIn(channel_id, team_handoff_notice_by_channel)
         finally:
@@ -432,6 +441,17 @@ class TicketFlowTests(TicketFlowTestCase):
         }
 
         bot = TicketBot(intents=discord.Intents.none())
+        started = asyncio.Event()
+
+        async def active_staff_turn():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                state.stop_ticket_channel(channel_id)
+
+        pending_tasks[channel_id] = asyncio.create_task(active_staff_turn())
+        await started.wait()
         try:
             with (
                 patch.object(config, "TELEGRAM_YSUPPORT_CHAT", "123"),
@@ -441,8 +461,8 @@ class TicketFlowTests(TicketFlowTestCase):
                     return_value=True,
                 ) as answer_callback,
                 patch(
-                    'ysupport.bot.telegram_handoff_controller.retire_handoff_notice'
-                ) as retire_notice,
+                    'ysupport.bot.telegram_handoff_controller.edit_handoff_notice'
+                ) as edit_notice,
                 patch('ysupport.bot.telegram_handoff_controller.logging.error') as log_error,
             ):
                 await bot.telegram_handoffs._handle_telegram_handoff_update(update)
@@ -454,7 +474,7 @@ class TicketFlowTests(TicketFlowTestCase):
                     "Please try again, or use Stop Bot in Discord."
                 ),
             )
-            retire_notice.assert_not_called()
+            edit_notice.assert_not_called()
             log_error.assert_called_once()
             self.assertIn(channel_id, stopped_channels)
             self.assertEqual(stop_reasons_by_channel[channel_id], "manual_stop")
@@ -483,27 +503,28 @@ class TicketFlowTests(TicketFlowTestCase):
 
             with (
                 patch.object(config, "TELEGRAM_YSUPPORT_CHAT", "123"),
+                patch.object(bot.telegram_handoffs, "_wake_delivery_worker"),
                 patch(
                     'ysupport.bot.telegram_handoff_controller.answer_telegram_callback_query',
                     return_value=True,
                 ) as retry_answer,
                 patch(
-                    'ysupport.bot.telegram_handoff_controller.retire_handoff_notice',
+                    'ysupport.bot.telegram_handoff_controller.edit_handoff_notice',
                     return_value=True,
-                ) as retry_retire,
+                ) as retry_edit,
             ):
                 await bot.telegram_handoffs._handle_telegram_handoff_update(update)
+                await bot.telegram_handoffs._resume_pending_telegram_handoff_replies()
 
             retry_answer.assert_awaited_once_with(
                 callback_query_id="callback-4",
                 message_text="Handoff dismissed. Handle this ticket in Discord.",
             )
-            retry_retire.assert_awaited_once_with(
+            retry_edit.assert_awaited_once_with(
                 chat_id="123",
                 message_id=456,
-                fallback_message_text=build_dismissed_handoff_notice(
-                    "Dismissed. Handle in Discord."
-                ),
+                message_text=build_dismissed_handoff_notice(""),
+                missing_ok=True,
             )
             self.assertNotIn(channel_id, team_handoff_notice_by_channel)
             persisted = state._read_json(state._TICKET_STATE_DIR / f"{channel_id}.json")

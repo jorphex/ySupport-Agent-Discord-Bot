@@ -30,7 +30,6 @@ from ysupport.integrations.handoff import (
     edit_handoff_notice,
     fetch_telegram_updates,
     is_substantive_team_reply,
-    retire_handoff_notice,
     send_telegram_message,
     TelegramApiError,
 )
@@ -166,9 +165,11 @@ class TelegramHandoffController:
     async def _resume_pending_telegram_handoff_replies(self) -> None:
         await self.public.resume()
         for channel_id, notice in list(team_handoff_notice_by_channel.items()):
-            if not self._can_deliver_handoff(channel_id, notice):
-                continue
             phase = notice.status
+            if phase != "dismissed_pending_edit" and not self._can_deliver_handoff(channel_id, notice):
+                continue
+            if team_handoff_notice_by_channel.get(channel_id) is not notice:
+                continue
             recovery_key = (
                 channel_id,
                 notice.telegram_message_id,
@@ -178,6 +179,16 @@ class TelegramHandoffController:
                 continue
             self._delivery_channels.add(channel_id)
             try:
+                if phase == "dismissed_pending_edit":
+                    edited = await edit_handoff_notice(
+                        chat_id=notice.telegram_chat_id,
+                        message_id=notice.telegram_message_id,
+                        message_text=build_dismissed_handoff_notice(notice.message_text or ""),
+                        missing_ok=True,
+                    )
+                    if edited and team_handoff_notice_by_channel.get(channel_id) is notice:
+                        clear_team_handoff_notice(channel_id)
+                    continue
                 if phase in {"pending_delivery", "posting"} and notice.pending_reply_text:
                     self._telegram_recovery_attempts.add(recovery_key)
                     try:
@@ -331,12 +342,22 @@ class TelegramHandoffController:
             )
             return
 
+        team_handoff_notice_by_channel[matched_channel_id] = TeamHandoffNotice(
+            telegram_chat_id=matched_notice.telegram_chat_id,
+            telegram_message_id=matched_notice.telegram_message_id,
+            reason=matched_notice.reason,
+            message_text=matched_notice.message_text,
+            status="dismissed_pending_edit",
+        )
         stopped_durably = stop_ticket_channel(matched_channel_id)
+        if not stopped_durably:
+            team_handoff_notice_by_channel.pop(matched_channel_id, None)
         await cancel_pending_ticket_task(matched_channel_id)
         await cancel_handoff_delivery(matched_channel_id)
 
         if not stopped_durably:
-            team_handoff_notice_by_channel[matched_channel_id] = matched_notice
+            if matched_channel_id in stopped_channels:
+                team_handoff_notice_by_channel.setdefault(matched_channel_id, matched_notice)
             logging.error(
                 "Stopped Telegram handoff for channel %s in memory, but durable cleanup failed.",
                 matched_channel_id,
@@ -350,30 +371,12 @@ class TelegramHandoffController:
             )
             return
 
+        stats.record("ticket_handoff_dismissed")
         await answer_telegram_callback_query(
             callback_query_id=callback_query_id,
             message_text="Handoff dismissed. Handle this ticket in Discord.",
         )
-        retired = await retire_handoff_notice(
-            chat_id=chat_id,
-            message_id=message_id,
-            fallback_message_text=build_dismissed_handoff_notice(
-                matched_notice.message_text or "Dismissed. Handle in Discord."
-            ),
-        )
-        if retired:
-            stats.record("ticket_handoff_dismissed")
-            return
-
-        team_handoff_notice_by_channel[matched_channel_id] = matched_notice
-        retry_persisted = persist_ticket_state(matched_channel_id)
-        logging.warning(
-            "Dismissed Telegram handoff for channel %s, but could not remove "
-            "or edit notice %s; cleanup retry persisted=%s.",
-            matched_channel_id,
-            message_id,
-            retry_persisted,
-        )
+        self._wake_delivery_worker()
 
     async def _run_handoff_delivery(self, *, channel_id, notice, team_reply_text) -> bool | None:
         task = asyncio.create_task(self._deliver_telegram_handoff_reply(
