@@ -41,8 +41,9 @@ Progress keeps the handoff open. When a requester answers a team question or
 adds new information, ySupport acknowledges it in Discord and sends a new
 Telegram reply with the next action, excerpt, and source link. A courtesy-only
 message can stay quiet. Contributors can reply to the original notice or later
-notices. If Telegram cannot confirm a follow-up send, ySupport adds its source
-link to the original notice.
+notices. On startup or after reconnecting, ySupport checks Discord for requester
+updates posted while it was offline. If Telegram cannot confirm a follow-up send, ySupport adds its
+source link to the original notice.
 
 A final update closes the Telegram handoff and keeps the Discord conversation.
 **Dismiss** closes replies and leaves the notice visible. **Reopen** creates a

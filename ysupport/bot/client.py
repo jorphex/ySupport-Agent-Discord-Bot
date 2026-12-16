@@ -265,6 +265,9 @@ class TicketBot(discord.Client):
         self.add_view(InitialInquiryView())
         self.add_view(StopBotView())
 
+    async def on_connect(self):
+        self.telegram_handoffs.request_history_recovery()
+
     async def on_ready(self):
         logging.info(f"Logged in as {self.user} (ID: {self.user.id})")
         logging.info(f"Monitoring Yearn Ticket Category ID: {config.YEARN_TICKET_CATEGORY_ID}")

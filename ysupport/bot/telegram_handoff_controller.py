@@ -230,6 +230,10 @@ class TelegramHandoffController:
                 self._wake_delivery_worker()
         return True
 
+    def request_history_recovery(self) -> None:
+        for notice in team_handoff_notice_by_channel.values():
+            notice.catch_up_requester_history = True
+
     def start(self) -> bool:
         if self._closing or not config.TELEGRAM_BOT_TOKEN or not config.TELEGRAM_YSUPPORT_CHAT:
             return False
@@ -315,19 +319,54 @@ class TelegramHandoffController:
                 continue
             if channel_id in self._delivery_channels:
                 continue
-            if phase in {"open", "awaiting_user"} and notice.queued_replies:
-                reply, *remaining = notice.queued_replies
-                notice = self._save_transition(
-                    channel_id, notice, status="pending_delivery", telegram_reply_id=reply.message_id,
-                    pending_reply_text=reply.text, pending_reply_reference=reply.reference,
-                    pending_reply_source_id=reply.source_id, queued_replies=remaining,
-                )
-                phase = notice.status
-            recovery_key = self._recovery_key(channel_id, notice)
-            if recovery_key in self._telegram_recovery_attempts:
-                continue
             self._delivery_channels.add(channel_id)
             try:
+                if notice.catch_up_requester_history and phase in {"opening", "open", "awaiting_user", "pending_delivery"}:
+                    # Consume this request before reading. Another READY can request a newer scan.
+                    notice.catch_up_requester_history = False
+                    try:
+                        recovered = await self._catch_up_requester_history(channel_id, notice)
+                    except (discord.HTTPException, discord.RateLimited, OSError, asyncio.TimeoutError, RuntimeError):
+                        if self._can_deliver_handoff(channel_id, notice):
+                            notice.catch_up_requester_history = True
+                        logging.warning("Could not recover Discord updates for ticket %s; will retry.", channel_id, exc_info=True)
+                        continue
+                    if recovered is None:
+                        if self._can_deliver_handoff(channel_id, notice):
+                            notice.catch_up_requester_history = True
+                        continue
+                    notice = recovered
+                    if notice.catch_up_requester_history:
+                        self._wake_delivery_worker()
+                        continue
+                recovering_updates = (
+                    bool(notice.requester_update_ids)
+                    and notice.requester_update_ids[0] <= (notice.requester_history_after_id or 0)
+                )
+                if (recovering_updates and phase == "pending_delivery"
+                    and notice.telegram_reply_id is not None and notice.pending_reply_text):
+                    # An interrupted draft has no outbound write yet. Resume it after the recovered updates.
+                    reply = QueuedTelegramReply(
+                        notice.telegram_reply_id, notice.pending_reply_text,
+                        notice.pending_reply_reference, notice.pending_reply_source_id,
+                    )
+                    self._telegram_recovery_attempts.discard(self._recovery_key(channel_id, notice))
+                    phase = "awaiting_user" if notice.question_id else "open"
+                    notice = self._save_transition(
+                        channel_id, notice, status=phase, queued_replies=[reply, *notice.queued_replies],
+                        pending_reply_text=None, pending_reply_reference=None, pending_reply_source_id=None,
+                    )
+                if not recovering_updates and phase in {"open", "awaiting_user"} and notice.queued_replies:
+                    reply, *remaining = notice.queued_replies
+                    notice = self._save_transition(
+                        channel_id, notice, status="pending_delivery", telegram_reply_id=reply.message_id,
+                        pending_reply_text=reply.text, pending_reply_reference=reply.reference,
+                        pending_reply_source_id=reply.source_id, queued_replies=remaining,
+                    )
+                    phase = notice.status
+                recovery_key = self._recovery_key(channel_id, notice)
+                if recovery_key in self._telegram_recovery_attempts:
+                    continue
                 if phase not in {"delivered_pending_close", "dismissed_pending_edit", "review"}:
                     self.adopt_queued_ticket_inputs(channel_id)
                 if phase in {"opening", "opening_uncertain"}:
@@ -400,14 +439,20 @@ class TelegramHandoffController:
             finally:
                 self._delivery_channels.discard(channel_id)
                 current = team_handoff_notice_by_channel.get(channel_id)
-                if current is not None and (
-                    current.status != phase and current.status in {"activating", "awaiting_user", "dismissed_pending_edit"}
-                    or current.status in {"open", "awaiting_user"} and current.queued_replies
-                    or current is not notice and (
-                        current.status == "opening" or current.status == "open" and current.requester_update_ids
-                    )
-                ):
-                    self._wake_delivery_worker()
+                if current is not None:
+                    phase_changed = current.status != phase
+                    if current.catch_up_requester_history:
+                        ready = phase_changed
+                    else:
+                        ready = (
+                            phase_changed and current.status in {"activating", "awaiting_user", "dismissed_pending_edit"}
+                            or current.status in {"open", "awaiting_user"} and current.queued_replies
+                            or current is not notice and (
+                                current.status == "opening" or current.status == "open" and current.requester_update_ids
+                            )
+                        )
+                    if ready:
+                        self._wake_delivery_worker()
         active_recovery_keys = {
             self._recovery_key(channel_id, notice)
             for channel_id, notice in team_handoff_notice_by_channel.items()
@@ -415,12 +460,43 @@ class TelegramHandoffController:
         }
         self._telegram_recovery_attempts.intersection_update(active_recovery_keys)
 
+    async def _catch_up_requester_history(self, channel_id, notice):
+        channel = self.bot.get_channel(channel_id)
+        owner_id = ticket_owner_user_id_by_channel.get(channel_id)
+        if channel is None:
+            return None
+        if owner_id is None or getattr(getattr(channel, "category", None), "id", None) not in config.CATEGORY_CONTEXT_MAP:
+            return notice
+        cursor = max(notice.requester_history_after_id or 0, notice.relayed_requester_id)
+        if not cursor:
+            last_reply = last_bot_reply_ts_by_channel.get(channel_id)
+            cursor = notice.question_id or (discord.utils.time_snowflake(last_reply) if last_reply else 0)
+        if not cursor:
+            # Older notices without any Discord watermark start at the current end of the ticket.
+            async for message in channel.history(limit=1):
+                cursor = message.id
+
+        scanned_through = cursor
+        if cursor:
+            async for message in channel.history(after=discord.Object(id=cursor), limit=None, oldest_first=True):
+                if not self._can_deliver_handoff(channel_id, notice):
+                    return None
+                scanned_through = max(scanned_through, message.id)
+                if message.author.id == owner_id and self._should_relay_requester_update(
+                    notice, message.id, _message_text_for_turn(message), getattr(message, "attachments", None),
+                ):
+                    self._record_requester_input(channel_id, notice, message)
+        if not self._can_deliver_handoff(channel_id, notice):
+            return None
+        return self._save_transition(channel_id, notice, requester_history_after_id=scanned_through)
+
     def queue_initial_ticket_handoff(
         self, channel_id: int, reason: str, opening: OpeningTeamHandoff,
     ) -> None:
         remember_team_handoff_notice(channel_id, TeamHandoffNotice(
             telegram_chat_id=config.TELEGRAM_YSUPPORT_CHAT, telegram_message_id=0,
             reason=reason, status="opening", opening=opening,
+            requester_history_after_id=opening.discord_reply_id or max(opening.source_ids, default=0),
         ))
         self._wake_delivery_worker()
 
@@ -542,7 +618,7 @@ class TelegramHandoffController:
             return "I couldn’t identify the ticket requester."
 
         try:
-            revision, history, _, _, bounded = await self._ticket_snapshot(channel, owner_id, None)
+            revision, history, _, after_id, bounded = await self._ticket_snapshot(channel, owner_id, None)
             source = next(((entry[0], entry[3]) for entry in reversed(revision) if entry[2] == "ticket_user"), None)
             if source is None and bounded:
                 async for earlier in channel.history(limit=None):
@@ -573,7 +649,8 @@ class TelegramHandoffController:
                 )
                 return "The ticket changed while I was preparing the handoff. Review the ticket before retrying."
             notice = TeamHandoffNotice(sent.chat_id, sent.message_id, reason, sent.message_text,
-                                       status="activating", discord_input_ids=[source_id])
+                                       status="activating", discord_input_ids=[source_id],
+                                       requester_history_after_id=after_id, catch_up_requester_history=True)
             team_handoff_notice_by_channel[channel_id] = notice
             job.mark_escalated_to_human()
             saved = persist_ticket_state(channel_id)

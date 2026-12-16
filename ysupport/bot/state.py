@@ -123,6 +123,8 @@ class TeamHandoffNotice:
     queued_replies: list[QueuedTelegramReply] = field(default_factory=list)
     requester_update_ids: list[int] = field(default_factory=list)
     relayed_requester_id: int = 0
+    requester_history_after_id: int | None = None
+    catch_up_requester_history: bool = False
     opening: OpeningTeamHandoff | None = None
 
 
@@ -522,6 +524,10 @@ def hydrate_ticket_state(channel_id: int, *, payload: dict[str, Any] | None = No
                 requester_update_ids=[ident for ident in handoff_payload.get("requester_update_ids", [])
                                       if type(ident) is int],
                 relayed_requester_id=handoff_payload.get("relayed_requester_id") or 0,
+                requester_history_after_id=(
+                    cursor if type(cursor := handoff_payload.get("requester_history_after_id")) is int else None
+                ),
+                catch_up_requester_history=True,
                 queued_replies=[
                     QueuedTelegramReply(
                         row["message_id"], row["text"], _normalize_optional_text(row.get("reference")),
@@ -1056,6 +1062,7 @@ def _serialize_team_handoff_notice(
         "queued_replies": [asdict(reply) for reply in notice.queued_replies],
         "requester_update_ids": notice.requester_update_ids,
         "relayed_requester_id": notice.relayed_requester_id,
+        "requester_history_after_id": notice.requester_history_after_id,
         **({"opening": asdict(notice.opening)} if notice.opening is not None else {}),
         "followup_attachments": [
             dict(attachment) for attachment in notice.followup_attachments
