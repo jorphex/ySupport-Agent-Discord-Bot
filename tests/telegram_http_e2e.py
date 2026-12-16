@@ -1509,6 +1509,73 @@ async def verify_handoff_restart_catchup():
             state.clear_ticket_channel_state(channel.id, delete_persisted=True)
 
 
+async def verify_legacy_dismissed_handoff():
+    import discord
+
+    channel = _FakeDiscordChannel(7790)
+    channel.category = SimpleNamespace(id=1)
+    channel.guild = SimpleNamespace(id=2)
+    channel.name = "ticket-1722"
+    channel.history_messages.append(SimpleNamespace(
+        id=8050, author=SimpleNamespace(id=7791, bot=False), content="Please review this report.", attachments=[],
+    ))
+    bot = TicketBot(intents=discord.Intents.none())
+    bot.get_channel = lambda ident: channel if ident == channel.id else None
+
+    async def reply(*, sender=900, notice_id=7940, guild_id=2, chat_id=123):
+        await bot.telegram_handoffs._handle_telegram_handoff_update({"message": {
+            "message_id": 7950, "chat": {"id": chat_id}, "text": "Can we reopen this?",
+            "reply_to_message": {
+                "message_id": notice_id, "from": {"id": sender, "is_bot": True},
+                "text": "#ticket-1722\n\nDismissed. Telegram replies are closed. Continue in Discord.",
+                "entities": [{"type": "text_link", "url": f"https://discord.com/channels/{guild_id}/{channel.id}"}],
+            },
+        }})
+
+    with (
+        TelegramHttpFixture(held_method=None) as http,
+        patch.object(config, "TELEGRAM_BOT_TOKEN", "900:fixture"),
+        patch.object(config, "CATEGORY_CONTEXT_MAP", {1: "yearn"}),
+        patch("ysupport.bot.discord_support_runtime.summarize_handoff_summary", return_value=None),
+    ):
+        try:
+            state.remember_ticket_owner_user_id(channel.id, channel.history_messages[0].author.id)
+            state.mark_ticket_channel_stopped(channel.id, reason="manual_stop")
+            await reply()
+            state.mark_ticket_channel_stopped(channel.id, reason="staff_takeover")
+            await reply(sender=901)
+            await reply(guild_id=3)
+            await reply(chat_id=456)
+            assert not http.requests and channel.id not in state.reopenable_handoff_by_channel
+
+            await reply()
+            markup, = [payload for method, payload in http.applied if method == "editMessageReplyMarkup"]
+            assert markup == {
+                "chat_id": "123", "message_id": 7940,
+                "reply_markup": {"inline_keyboard": [[{"text": "Reopen", "callback_data": f"reopen_ticket:{channel.id}"}]]},
+            }
+            path = state._TICKET_STATE_DIR / f"{channel.id}.json"
+            assert json.loads(path.read_text())["reopenable_handoff"] == 7940
+            assert channel.id not in state.team_handoff_notice_by_channel and not channel.sent_messages
+            await reply(notice_id=7930)
+            assert len(http.requests) == 1
+
+            await bot.telegram_handoffs._handle_telegram_handoff_update({"callback_query": {
+                "id": "legacy-reopen", "data": f"reopen_ticket:{channel.id}",
+                "message": {"chat": {"id": 123}, "message_id": 7940},
+            }})
+            await eventually(lambda: channel.id in state.team_handoff_notice_by_channel
+                             and state.team_handoff_notice_by_channel[channel.id].status == "open")
+            active = state.team_handoff_notice_by_channel[channel.id]
+            assert active.telegram_message_id != 7940 and "Please review this report." in active.message_text
+            assert active.requester_history_after_id == 8050 and channel.id in state.stopped_channels
+            assert not channel.sent_messages
+            return {"legacy_button_restored": True, "verified_origin": True, "fresh_handoff": True, "staff_ownership_preserved": True}
+        finally:
+            await bot.close()
+            state.clear_ticket_channel_state(channel.id, delete_persisted=True)
+
+
 async def verify_ordinary_staff_path(*, summon):
     import discord
 
@@ -1572,10 +1639,14 @@ async def main(artifact):
         report["scenarios"]["private_handoff_conversation"] = {"ok": True, **await verify_handoff_conversation()}
     except Exception as exc:
         report["scenarios"]["private_handoff_conversation"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-    try:
-        report["scenarios"]["handoff_restart_catchup"] = {"ok": True, **await verify_handoff_restart_catchup()}
-    except Exception as exc:
-        report["scenarios"]["handoff_restart_catchup"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    for name, scenario in (
+        ("handoff_restart_catchup", verify_handoff_restart_catchup),
+        ("legacy_dismissed_handoff", verify_legacy_dismissed_handoff),
+    ):
+        try:
+            report["scenarios"][name] = {"ok": True, **await scenario()}
+        except Exception as exc:
+            report["scenarios"][name] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
     for name, summon in (("ordinary_staff_takeover", False), ("ordinary_staff_summon", True)):
         try:
             report["scenarios"][name] = {"ok": True, **await verify_ordinary_staff_path(summon=summon)}

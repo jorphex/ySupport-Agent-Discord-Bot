@@ -47,8 +47,9 @@ source link to the original notice.
 
 A final update closes the Telegram handoff and keeps the Discord conversation.
 **Dismiss** closes replies and leaves the notice visible. **Reopen** creates a
-fresh notice from the latest Discord context. Each ticket can have one active
-handoff. Automatic Discord replies stay paused.
+fresh notice from the latest Discord context. For an older dismissed notice with
+no button, reply to it in Telegram to reveal **Reopen**. Each ticket can have one
+active handoff. Automatic Discord replies stay paused.
 
 **Stop Bot** in Discord cancels queued or active delivery and releases the
 execution slot. For one bot reply, staff can use `y:`. It reads the message

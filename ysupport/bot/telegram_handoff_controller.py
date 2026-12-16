@@ -35,8 +35,10 @@ from ysupport.integrations.handoff import (
     build_waiting_for_ticket_answer_notice,
     build_ticket_answer_notice,
     DISMISS_HANDOFF_CALLBACK_DATA,
+    DISMISSED_HANDOFF_TEXT,
     REOPEN_TICKET_HANDOFF_PREFIX,
     edit_handoff_notice,
+    enable_handoff_reopen,
     fetch_telegram_updates,
     replace_handoff_footer,
     send_telegram_message,
@@ -858,10 +860,45 @@ class TelegramHandoffController:
                     return int(ident)
         return None
 
-    def _recover_answer_notice(self, chat_id, message):
+    @staticmethod
+    def _is_bot_notice(message):
         sender = message.get("from")
         bot_id = config.TELEGRAM_BOT_TOKEN.partition(":")[0]
-        if not isinstance(sender, dict) or str(sender.get("id")) != bot_id:
+        return isinstance(sender, dict) and type(sender.get("id")) is int and str(sender["id"]) == bot_id
+
+    async def _offer_legacy_handoff_reopen(self, chat_id, message_id, message):
+        if not self._is_bot_notice(message) or not str(message.get("text") or "").endswith(DISMISSED_HANDOFF_TEXT):
+            return
+        prefix = "https://discord.com/channels/"
+        for entity in message.get("entities") or []:
+            if not isinstance(entity, dict) or entity.get("type") != "text_link":
+                continue
+            url = entity.get("url")
+            if not isinstance(url, str) or not url.startswith(prefix):
+                continue
+            parts = url[len(prefix):].split("/")
+            if len(parts) != 2 or not all(p.isascii() and p.isdecimal() and len(p) <= 20 for p in parts):
+                continue
+            guild_id, channel_id = map(int, parts)
+            channel = self.bot.get_channel(channel_id)
+            if (getattr(getattr(channel, "guild", None), "id", None) != guild_id
+                or getattr(getattr(channel, "category", None), "id", None) not in config.CATEGORY_CONTEXT_MAP):
+                continue
+            hydrate_ticket_state(channel_id)
+            current = reopenable_handoff_by_channel.get(channel_id)
+            if (stop_reasons_by_channel.get(channel_id) != "staff_takeover"
+                or channel_id in team_handoff_notice_by_channel or current not in (None, message_id)):
+                return
+            if current is None:
+                reopenable_handoff_by_channel[channel_id] = message_id
+                if not persist_ticket_state(channel_id):
+                    reopenable_handoff_by_channel.pop(channel_id, None)
+                    raise RuntimeError("Could not save legacy Telegram handoff recovery.")
+            await enable_handoff_reopen(chat_id=chat_id, message_id=message_id, ticket_id=channel_id)
+            return
+
+    def _recover_answer_notice(self, chat_id, message):
+        if not self._is_bot_notice(message):
             return None, None
         for channel_id, notice in team_handoff_notice_by_channel.items():
             if notice.telegram_chat_id != chat_id:
@@ -903,7 +940,7 @@ class TelegramHandoffController:
             return
         telegram_message_id = message.get("message_id")
         reply_to_message_id = reply_to_message.get("message_id")
-        if not isinstance(reply_to_message_id, int):
+        if type(reply_to_message_id) is not int or reply_to_message_id <= 0:
             return
 
         matched_channel_id, matched_notice = _find_team_handoff_notice(
@@ -914,6 +951,7 @@ class TelegramHandoffController:
         if matched_notice is None:
             matched_channel_id, matched_notice = self._recover_answer_notice(chat_id, reply_to_message)
         if matched_channel_id is None or matched_notice is None:
+            await self._offer_legacy_handoff_reopen(chat_id, reply_to_message_id, reply_to_message)
             return
         if not self._can_deliver_handoff(matched_channel_id, matched_notice) or not isinstance(telegram_message_id, int):
             return

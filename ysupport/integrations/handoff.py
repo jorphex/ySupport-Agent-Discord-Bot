@@ -45,6 +45,7 @@ _VAGUE_TEAM_REPLIES = {
 }
 
 DISMISS_HANDOFF_CALLBACK_DATA = "dismiss_handoff"
+DISMISSED_HANDOFF_TEXT = "Dismissed. Telegram replies are closed. Continue in Discord."
 REOPEN_TICKET_HANDOFF_PREFIX = "reopen_ticket:"
 _DISMISS_HANDOFF_BUTTON_TEXT = "Dismiss and handle in Discord"
 _TICKET_REPLY_INSTRUCTIONS = (
@@ -212,7 +213,7 @@ def build_archived_handoff_notice(original_notice: str) -> str:
 def build_dismissed_handoff_notice(original_notice: str) -> str:
     return _replace_handoff_footer(
         original_notice,
-        "<i>Dismissed. Telegram replies are closed. Continue in Discord.</i>",
+        f"<i>{DISMISSED_HANDOFF_TEXT}</i>",
     )
 
 
@@ -366,6 +367,22 @@ async def send_telegram_message(
     )
 
 
+def _reopen_markup(ticket_id: int) -> dict[str, Any]:
+    return {"inline_keyboard": [[{"text": "Reopen", "callback_data": f"{REOPEN_TICKET_HANDOFF_PREFIX}{ticket_id}"}]]}
+
+
+async def enable_handoff_reopen(*, chat_id: str, message_id: int, ticket_id: int) -> bool:
+    if _telegram_disabled_in_tests():
+        return False
+    try:
+        return bool(await _telegram_api_call("editMessageReplyMarkup", {
+            "chat_id": chat_id, "message_id": message_id, "reply_markup": _reopen_markup(ticket_id),
+        }))
+    except TelegramApiError as exc:
+        logging.warning("Could not enable Reopen on Telegram notice %s: %s", message_id, exc)
+        return False
+
+
 async def edit_handoff_notice(
     *,
     chat_id: str,
@@ -380,9 +397,7 @@ async def edit_handoff_notice(
         return False
     markup = _dismiss_markup() if dismiss_enabled else {"inline_keyboard": []}
     if reopen_ticket_id is not None:
-        markup = {"inline_keyboard": [[{
-            "text": "Reopen", "callback_data": f"{REOPEN_TICKET_HANDOFF_PREFIX}{reopen_ticket_id}",
-        }]]}
+        markup = _reopen_markup(reopen_ticket_id)
     payload = {
         "chat_id": chat_id,
         "message_id": message_id,
@@ -486,6 +501,7 @@ async def _telegram_api_call(
     url = f"https://api.telegram.org/bot{config.TELEGRAM_BOT_TOKEN}/{method}"
 
     body = json.dumps(payload).encode("utf-8")
+    editing = method in {"editMessageText", "editMessageReplyMarkup"}
 
     def _send() -> dict[str, Any] | None:
         req = request.Request(
@@ -499,22 +515,22 @@ async def _telegram_api_call(
                 parsed = json.loads(response.read().decode("utf-8"))
                 return parsed if isinstance(parsed, dict) else None
         except error.HTTPError as exc:
-            if exc.code == 400 and method in {"editMessageText", "deleteMessage"}:
+            if exc.code == 400 and (editing or method == "deleteMessage"):
                 try:
                     detail = json.loads(exc.read(4096))
                 except (ValueError, OSError):
                     detail = {}
                 description = str(detail.get("description", "")).lower() if isinstance(detail, dict) else ""
-                expected = ("bad request: message is not modified" if method == "editMessageText"
+                expected = ("bad request: message is not modified" if editing
                     else "bad request: message to delete not found")
                 if description.startswith(expected):
                     return {"ok": True, "result": True}
-                if method == "editMessageText" and description == "bad request: message to edit not found":
+                if editing and description == "bad request: message to edit not found":
                     raise TelegramMessageNotFound("Telegram handoff notice no longer exists.") from exc
             raise
 
     try:
-        if method in {"editMessageText", "deleteMessage"}:
+        if editing or method == "deleteMessage":
             key = (str(payload["chat_id"]), str(payload["message_id"]))
             lock = _telegram_message_locks.setdefault(key, asyncio.Lock())
             async with lock:
