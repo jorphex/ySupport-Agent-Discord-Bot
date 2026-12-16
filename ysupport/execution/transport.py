@@ -68,6 +68,8 @@ TICKET_EXECUTION_TRANSPORT_RESULT_SCHEMA: dict[str, Any] = {
                 "requires_human_handoff": {"type": "boolean"},
                 "handoff_reason": {"type": ["string", "null"]},
                 "verified_evidence": {"type": "array", "items": {"type": "string"}},
+                "handoff_reply_action": {"type": ["string", "null"]},
+                "next_staff_action": {"type": ["string", "null"]},
             },
             "additionalProperties": False,
         },
@@ -123,6 +125,8 @@ def serialize_flow_outcome(flow_outcome: TicketAgentFlowOutcome) -> dict[str, An
         "requires_human_handoff": flow_outcome.requires_human_handoff,
         "handoff_reason": flow_outcome.handoff_reason,
         **({"verified_evidence": list(flow_outcome.verified_evidence)} if flow_outcome.verified_evidence else {}),
+        **({"handoff_reply_action": flow_outcome.handoff_reply_action,
+            "next_staff_action": flow_outcome.next_staff_action} if flow_outcome.handoff_reply_action is not None else {}),
     }
 
 
@@ -136,6 +140,8 @@ def deserialize_flow_outcome(payload: dict[str, Any]) -> TicketAgentFlowOutcome:
         requires_human_handoff=payload.get("requires_human_handoff", False),
         handoff_reason=payload.get("handoff_reason"),
         verified_evidence=list(payload.get("verified_evidence", [])),
+        handoff_reply_action=payload.get("handoff_reply_action"),
+        next_staff_action=payload.get("next_staff_action"),
     )
 
 

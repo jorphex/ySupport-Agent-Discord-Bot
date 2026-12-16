@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from agents import TResponseInputItem
 
@@ -8,6 +8,8 @@ from ysupport.bot.state import BotRunContext, TicketInvestigationJob
 
 PRIVATE_TICKET_CONTEXT_LIMIT = 30
 PRIVATE_TICKET_HANDOFF_CONTEXT_LIMIT = 2 * PRIVATE_TICKET_CONTEXT_LIMIT
+TELEGRAM_HANDOFF_TURN_SOURCE = "telegram_team"
+HandoffReplyAction = Literal["reply_in_telegram", "ask_user", "update_user", "close", "no_update"]
 
 
 @dataclass
@@ -18,6 +20,8 @@ class TicketAgentFlowOutcome:
     requires_human_handoff: bool
     handoff_reason: str | None = None
     verified_evidence: list[str] = field(default_factory=list)
+    handoff_reply_action: HandoffReplyAction | None = None
+    next_staff_action: str | None = None
 
 
 @dataclass

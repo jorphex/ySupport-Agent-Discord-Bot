@@ -27,15 +27,27 @@ input in a fresh Codex session.
 
 ## Staff takeover and private handoffs
 
-A staff message pauses automatic Discord replies. A substantive response to an
-open Telegram handoff sends one Discord update and closes the handoff. Automatic
-replies stay paused.
+A staff message pauses automatic Discord replies. Reply to an open Telegram
+handoff in plain language. “What email address did they use?” asks ySupport to
+look in the ticket and answer in Telegram. “Ask them what email address they
+used” sends a Discord question when the address is missing. To have the
+requester confirm an address already in the ticket, ask for confirmation.
 
-**Dismiss** keeps the Telegram notice visible, marks it dismissed, and disables
-Telegram replies. **Stop Bot** in Discord cancels queued or active delivery and
-releases the execution slot. For one bot
-reply, staff can use `y:`. It reads the message staff reply to and up to four
-recent user images from ticket history. Staff images carry a separate label.
+Progress updates keep the handoff open. When a requester answers a team question,
+ySupport acknowledges them in Discord, then posts a new Telegram reply with
+the update, next action, and a source link. Contributors can reply to either
+Telegram notice. If Telegram cannot confirm the send, ySupport adds the source
+link to the original notice.
+
+A final update closes the Telegram handoff and keeps the Discord conversation.
+**Dismiss** closes replies and leaves the notice visible. **Reopen** creates a
+fresh notice from the latest Discord context. Each ticket can have one active
+handoff. Automatic Discord replies stay paused.
+
+**Stop Bot** in Discord cancels queued or active delivery and releases the
+execution slot. For one bot reply, staff can use `y:`. It reads the message
+staff reply to and up to four recent user images from ticket history. Staff
+images carry a separate label.
 
 The bot saves an accepted reply before acknowledging it. Independent workers
 keep polling and dismissal available. Notice edits and deletion stay ordered

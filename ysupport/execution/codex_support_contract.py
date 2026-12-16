@@ -3,10 +3,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 import json
 import re
-from typing import Any
+from typing import Any, get_args
 
 from ysupport.bot.bot_behavior import is_wallet_first_data_intent
-from ysupport.execution.contracts import PRIVATE_TICKET_HANDOFF_CONTEXT_LIMIT
+from ysupport.execution.contracts import (
+    HandoffReplyAction,
+    PRIVATE_TICKET_HANDOFF_CONTEXT_LIMIT,
+    TELEGRAM_HANDOFF_TURN_SOURCE,
+)
 from ysupport.execution.transport import TicketExecutionTransportRequest, TicketExecutionTransportResult
 from ysupport.execution.executor import TicketExecutionNonFallbackError
 
@@ -86,6 +90,20 @@ CODEX_SUPPORT_RESULT_SCHEMA: dict[str, Any] = {
     },
     "additionalProperties": False,
 }
+_HANDOFF_REPLY_PROPERTIES = {
+    "handoff_reply_action": {"type": "string", "enum": list(get_args(HandoffReplyAction))},
+    "next_staff_action": {"type": ["string", "null"]},
+}
+
+
+def support_result_schema(request: SupportTurnRequest) -> dict[str, Any]:
+    if request.current_turn_source != TELEGRAM_HANDOFF_TURN_SOURCE:
+        return CODEX_SUPPORT_RESULT_SCHEMA
+    return {
+        **CODEX_SUPPORT_RESULT_SCHEMA,
+        "required": [*CODEX_SUPPORT_RESULT_SCHEMA["required"], *_HANDOFF_REPLY_PROPERTIES],
+        "properties": {**CODEX_SUPPORT_RESULT_SCHEMA["properties"], **_HANDOFF_REPLY_PROPERTIES},
+    }
 
 
 @dataclass
@@ -135,7 +153,7 @@ class SupportTurnRequest:
     ) -> "SupportTurnRequest":
         channel_type = "public" if request.run_context.get("is_public_trigger") else "ticket"
         transcript_limit = (PRIVATE_TICKET_HANDOFF_CONTEXT_LIMIT
-                            if channel_type == "ticket" and request.turn_source == "internal_team"
+                            if channel_type == "ticket" and request.turn_source in {"internal_team", TELEGRAM_HANDOFF_TURN_SOURCE}
                             else _MAX_RECENT_TRANSCRIPT_ITEMS)
         recent_history = [
             item
@@ -250,6 +268,8 @@ class SupportTurnResult:
     used_tools: list[str]
     handoff_kind: str | None = None
     evidence_refs: list[str] | None = None
+    handoff_reply_action: HandoffReplyAction | None = None
+    next_staff_action: str | None = None
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -260,6 +280,8 @@ class SupportTurnResult:
             "evidence_summary": self.evidence_summary,
             "used_tools": list(self.used_tools),
             "evidence_refs": self.evidence_refs,
+            **({"handoff_reply_action": self.handoff_reply_action,
+                "next_staff_action": self.next_staff_action} if self.handoff_reply_action is not None else {}),
         }
 
     def to_json(self) -> str:
@@ -271,6 +293,9 @@ class SupportTurnResult:
         refs = payload.get("evidence_refs")
         if refs is not None and (not isinstance(refs, list) or any(not isinstance(ref, str) for ref in refs)):
             raise ValueError("Evidence references must be an array of strings or null.")
+        handoff_reply_action = payload.get("handoff_reply_action")
+        if handoff_reply_action is not None and handoff_reply_action not in get_args(HandoffReplyAction):
+            raise ValueError("Invalid Telegram handoff reply action.")
         return cls(
             answer=payload["answer"].strip(),
             requires_human_handoff=payload["requires_human_handoff"],
@@ -279,6 +304,8 @@ class SupportTurnResult:
             used_tools=_normalize_used_tools(payload.get("used_tools", [])),
             handoff_kind=_normalize_optional_text(payload.get("handoff_kind")),
             evidence_refs=refs,
+            handoff_reply_action=handoff_reply_action,
+            next_staff_action=_normalize_optional_text(payload.get("next_staff_action")),
         )
 
 
@@ -290,11 +317,22 @@ class SignedTransactionSafetyViolation(SupportTurnPolicyViolation):
     """Raised when a support response exposes a transaction-sized hex payload."""
 
 
+def contains_transaction_sized_hex_payload(text: str) -> bool:
+    return _TRANSACTION_SIZED_HEX_PAYLOAD_RE.search(text) is not None
+
+
 def verify_support_turn_result(
     result: SupportTurnResult,
     request: SupportTurnRequest,
 ) -> SupportTurnResult:
-    if not result.answer and result.evidence_refs is None:
+    if request.current_turn_source == TELEGRAM_HANDOFF_TURN_SOURCE:
+        if result.handoff_reply_action not in get_args(HandoffReplyAction):
+            raise ValueError("Telegram handoff replies must specify a delivery action.")
+        if result.handoff_reply_action == "no_update":
+            result = replace(result, answer="", next_staff_action=None, evidence_refs=None)
+    elif result.handoff_reply_action is not None:
+        result = replace(result, handoff_reply_action=None, next_staff_action=None)
+    if not result.answer and result.evidence_refs is None and result.handoff_reply_action != "no_update":
         raise ValueError("Support result answer cannot be empty.")
     if not result.evidence_summary:
         raise ValueError("Support result evidence summary cannot be empty.")
@@ -308,10 +346,11 @@ def verify_support_turn_result(
             result.answer,
             result.evidence_summary,
             result.handoff_reason,
+            result.next_staff_action,
         )
         if value
     )
-    if _TRANSACTION_SIZED_HEX_PAYLOAD_RE.search(visible_text):
+    if contains_transaction_sized_hex_payload(visible_text):
         raise SignedTransactionSafetyViolation(
             "Support result contains a transaction-sized serialized hex payload."
         )
@@ -515,6 +554,8 @@ def support_result_to_transport_result(
             "requires_human_handoff": result.requires_human_handoff,
             "handoff_reason": result.handoff_reason,
             **({"verified_evidence": verified_evidence} if verified_evidence else {}),
+            **({"handoff_reply_action": result.handoff_reply_action,
+                "next_staff_action": result.next_staff_action} if result.handoff_reply_action is not None else {}),
         },
         updated_job=updated_job,
     )

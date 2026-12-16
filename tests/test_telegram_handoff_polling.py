@@ -7,7 +7,6 @@ from unittest.mock import patch
 import discord
 
 from ysupport import config
-from ysupport.integrations import handoff
 from ysupport.bot.state import (
     TeamHandoffNotice,
     clear_ticket_channel_state,
@@ -16,7 +15,6 @@ from ysupport.bot.state import (
 from ysupport.integrations.handoff import (
     build_failed_delivery_handoff_notice,
     build_handoff_notice,
-    TelegramApiError,
 )
 from ysupport.bot.telegram_handoff_controller import TelegramHandoffController
 from ysupport.bot.client import (
@@ -181,7 +179,9 @@ class TicketFlowTests(TicketFlowTestCase):
             message_id: int,
             message_text: str,
             missing_ok: bool = False,
+            dismiss_enabled: bool = False,
         ) -> bool:
+            self.assertTrue(dismiss_enabled)
             failed_status_edits.append((chat_id, message_id, message_text))
             return True
 

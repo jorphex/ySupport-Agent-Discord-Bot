@@ -36,7 +36,7 @@ from tests.ticket_flow_test_support import TicketFlowTestCase
 
 
 class TicketFlowTests(TicketFlowTestCase):
-    async def test_telegram_handoff_dismissal_stops_and_clears_ticket_before_edit(
+    async def test_telegram_handoff_dismissal_stops_delivery_and_preserves_history(
         self,
     ) -> None:
         channel_id = 295
@@ -108,10 +108,12 @@ class TicketFlowTests(TicketFlowTestCase):
             message_id: int,
             message_text: str,
             missing_ok: bool,
+            reopen_ticket_id: int,
         ) -> bool:
             self.assertTrue(missing_ok)
+            self.assertEqual(reopen_ticket_id, channel_id)
             self.assertIn(channel_id, stopped_channels)
-            self.assertNotIn(channel_id, conversation_threads)
+            self.assertEqual(len(conversation_threads[channel_id]), 2)
             self.assertNotIn(channel_id, ticket_investigation_jobs)
             self.assertNotIn(channel_id, pending_messages)
             self.assertNotIn(channel_id, pending_attachments_by_channel)
@@ -119,7 +121,7 @@ class TicketFlowTests(TicketFlowTestCase):
             self.assertIsNotNone(persisted)
             assert persisted is not None
             self.assertTrue(persisted["stopped"])
-            self.assertEqual(persisted["stop_reason"], "manual_stop")
+            self.assertEqual(persisted["stop_reason"], "staff_takeover")
             self.assertEqual(persisted["team_handoff_notice"]["status"], "dismissed_pending_edit")
             self.assertFalse(persisted["team_handoff_notice"]["followup_attachments"])
             edited_messages.append((chat_id, message_id, message_text))
@@ -151,11 +153,12 @@ class TicketFlowTests(TicketFlowTestCase):
                 stopped_channels.discard(channel_id)
                 stop_reasons_by_channel.pop(channel_id, None)
                 ticket_owner_user_id_by_channel.pop(channel_id, None)
+                conversation_threads.pop(channel_id, None)
                 state.hydrate_ticket_state(channel_id)
                 self.assertIn(channel_id, stopped_channels)
                 self.assertEqual(
                     stop_reasons_by_channel[channel_id],
-                    "manual_stop",
+                    "staff_takeover",
                 )
                 self.assertEqual(
                     ticket_owner_user_id_by_channel[channel_id],
@@ -188,7 +191,7 @@ class TicketFlowTests(TicketFlowTestCase):
                 ],
             )
             self.assertNotIn(channel_id, pending_tasks)
-            self.assertEqual(stop_reasons_by_channel[channel_id], "manual_stop")
+            self.assertEqual(stop_reasons_by_channel[channel_id], "staff_takeover")
             self.assertEqual(ticket_owner_user_id_by_channel[channel_id], 777)
             reset_session.assert_called_once_with(channel_id)
             internal_turn.assert_not_called()
@@ -198,9 +201,9 @@ class TicketFlowTests(TicketFlowTestCase):
             self.assertIsNotNone(payload)
             assert payload is not None
             self.assertTrue(payload["stopped"])
-            self.assertEqual(payload["stop_reason"], "manual_stop")
+            self.assertEqual(payload["stop_reason"], "staff_takeover")
             self.assertEqual(payload["ticket_owner_user_id"], 777)
-            self.assertEqual(payload["history"], [])
+            self.assertEqual([row["content"] for row in payload["history"]], ["initial issue", "follow-up details"])
             self.assertIsNone(payload["investigation_job"])
             self.assertIsNone(payload["team_handoff_notice"])
         finally:
@@ -354,11 +357,12 @@ class TicketFlowTests(TicketFlowTestCase):
                 message_id=456,
                 message_text=build_dismissed_handoff_notice(original_notice),
                 missing_ok=True,
+                reopen_ticket_id=channel_id,
             )
             self.assertIn(channel_id, stopped_channels)
-            self.assertEqual(stop_reasons_by_channel[channel_id], "manual_stop")
+            self.assertEqual(stop_reasons_by_channel[channel_id], "staff_takeover")
             self.assertIn(channel_id, team_handoff_notice_by_channel)
-            self.assertNotIn(channel_id, conversation_threads)
+            self.assertEqual(conversation_threads[channel_id], [{"role": "user", "content": "initial issue"}])
             self.assertNotIn(channel_id, ticket_investigation_jobs)
             persisted = state._read_json(state._TICKET_STATE_DIR / f"{channel_id}.json")
             self.assertIsNotNone(persisted)
@@ -381,11 +385,12 @@ class TicketFlowTests(TicketFlowTestCase):
                     }
                 })
             run.assert_not_awaited()
-            self.assertEqual(stop_reasons_by_channel[channel_id], "manual_stop")
+            self.assertEqual(stop_reasons_by_channel[channel_id], "staff_takeover")
 
             stopped_channels.discard(channel_id)
             stop_reasons_by_channel.pop(channel_id, None)
             team_handoff_notice_by_channel.pop(channel_id, None)
+            conversation_threads.pop(channel_id, None)
             state.hydrate_ticket_state(channel_id)
             self.assertIn(channel_id, stopped_channels)
             self.assertIn(channel_id, team_handoff_notice_by_channel)
@@ -409,6 +414,7 @@ class TicketFlowTests(TicketFlowTestCase):
                 message_id=456,
                 message_text=build_dismissed_handoff_notice(original_notice),
                 missing_ok=True,
+                reopen_ticket_id=channel_id,
             )
             self.assertNotIn(channel_id, team_handoff_notice_by_channel)
         finally:
@@ -525,6 +531,7 @@ class TicketFlowTests(TicketFlowTestCase):
                 message_id=456,
                 message_text=build_dismissed_handoff_notice(""),
                 missing_ok=True,
+                reopen_ticket_id=channel_id,
             )
             self.assertNotIn(channel_id, team_handoff_notice_by_channel)
             persisted = state._read_json(state._TICKET_STATE_DIR / f"{channel_id}.json")

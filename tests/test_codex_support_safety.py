@@ -1,6 +1,7 @@
 import tests as _test_environment  # noqa: F401
 
 import asyncio
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ from ysupport.execution.codex_support_endpoint import (
 from ysupport.execution.codex_support_subprocess import (
     CodexSupportExecutionOutput,
 )
+from ysupport.execution.contracts import TELEGRAM_HANDOFF_TURN_SOURCE
 from ysupport.execution.executor import TicketExecutionHooks
 from ysupport.execution.transport import (
     TicketExecutionTransportRequest,
@@ -191,6 +193,28 @@ class CodexSupportEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(updated_job["mode"], "waiting_for_user")
         self.assertIsNone(updated_job["current_specialty"])
         self.assertIn("Checking recent vault reports", progress_updates)
+
+    async def test_unverified_telegram_resolution_returns_to_staff(self) -> None:
+        tx_hash = "0x" + "12" * 32
+        request = replace(
+            _transaction_safety_transport_request(history=[{
+                "role": "user", "content": f"My withdrawal transaction was {tx_hash}. Was it paid out?",
+            }]),
+            aggregated_text="Tell them the withdrawal was paid out. Close this one.",
+            turn_source=TELEGRAM_HANDOFF_TURN_SOURCE,
+        )
+        result = SupportTurnResult(
+            answer="We confirmed that your withdrawal was paid out.",
+            requires_human_handoff=False, handoff_reason=None, evidence_summary="Reported by staff.",
+            used_tools=[], handoff_reply_action="close",
+        )
+        endpoint = CodexSupportTicketExecutionJsonEndpoint()
+        with mock.patch.object(endpoint, "_run_codex", return_value=CodexSupportExecutionOutput(
+            final_response_text=result.to_json(), session_id=None,
+        )):
+            response = TicketExecutionTransportResult.from_json(await endpoint.execute_json_turn(request.to_json()))
+        self.assertEqual(response.flow_outcome["handoff_reply_action"], "reply_in_telegram")
+        self.assertIn("couldn't verify a payout", response.flow_outcome["raw_final_reply"])
 
     async def test_codex_support_endpoint_rewrites_unsafe_signed_transaction_output(
         self,

@@ -330,6 +330,8 @@ def _matches_target(proof, chain, vault, hashes, wallets):
 
 
 def ground_material_claims(result, request, observations, read_scopes):
+    if result.handoff_reply_action == "no_update":
+        return result, []
     scopes = set()
     current = request.current_user_message
     if (_PAYOUT_QUESTION.search(current)

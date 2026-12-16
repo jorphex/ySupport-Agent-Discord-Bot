@@ -38,7 +38,7 @@ from ysupport.bot.views import stop_ticket_for_manual_support
 from ysupport.bot.client import TicketBot
 from ysupport.execution.codex_support_contract import SupportTurnRequest
 from ysupport.execution.codex_support_sessions import CodexSupportSessionManager
-from ysupport.execution.contracts import TicketAgentFlowOutcome
+from ysupport.execution.contracts import TELEGRAM_HANDOFF_TURN_SOURCE, TicketAgentFlowOutcome
 from ysupport.execution.transport import TicketExecutionTransportRequest
 
 
@@ -353,7 +353,9 @@ async def verify_private_ticket_update(mode):
             return SimpleNamespace(flow_outcome=TicketAgentFlowOutcome(
                 raw_final_reply=answer, conversation_history=request.current_history + [
                     {"role": "assistant", "content": answer}], completed_agent_key=None,
-                requires_human_handoff=False), updated_job=request.investigation_job)
+                requires_human_handoff=False,
+                handoff_reply_action="close" if request.turn_source == TELEGRAM_HANDOFF_TURN_SOURCE else None),
+                updated_job=request.investigation_job)
 
     executor = Executor()
 
@@ -758,8 +760,9 @@ async def verify_handoff_presentation(*, public=True, metadata=True, summary_fai
                     assert len(sends) == 1
                     notice = bot.telegram_handoffs.public.records[original_id].message_text if public else sends[0]["text"]
                     assert "SERVER NAME" not in notice and "Ticket-7681" not in notice
-                    assert "<b>Action</b>: " + action in notice
-                    assert "<b>Issue</b>: " + (support_reply if summary_failure else summary) in notice
+                    assert ("<b>Action</b>: " if public else "<b>Action</b>\n") + action in notice
+                    assert ("<b>Issue</b>: " if public else "<b>Context</b>\n") + (
+                        support_reply if summary_failure else summary) in notice
                     assert ("<b>Verified evidence</b>" in notice) == (not public)
                     assert (proof in notice) == (not public)
                     assert any("I've notified" in text for text in channel.sent_messages)
@@ -788,7 +791,7 @@ async def verify_handoff_presentation(*, public=True, metadata=True, summary_fai
                         await eventually(lambda: original_id not in bot.telegram_handoffs.public.records)
                         assert channel_id not in state.stopped_channels and len(executor.calls) == 1
                     else:
-                        assert "Reply to this message" in notice
+                        assert "Reply here to update the ticket." in notice
                         assert sends[0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "dismiss_handoff"
                         saved = state.team_handoff_notice_by_channel[channel_id]
                         assert saved.message_text == notice and saved.status == "open"
@@ -801,7 +804,11 @@ async def verify_handoff_presentation(*, public=True, metadata=True, summary_fai
                     edits = [payload for method, payload in http.applied if method == "editMessageText"
                              and payload["message_id"] == saved.telegram_message_id]
                     assert edits[-1]["text"] == handoff.build_dismissed_handoff_notice(notice)
-                    assert edits[-1]["reply_markup"] == {"inline_keyboard": []}
+                    buttons = edits[-1]["reply_markup"]["inline_keyboard"]
+                    if public:
+                        assert not buttons
+                    else:
+                        assert buttons == [[{"text": "Reopen", "callback_data": f"reopen_ticket:{channel_id}"}]]
                     assert "Telegram replies are closed" in edits[-1]["text"]
                     await bot.telegram_handoffs._handle_telegram_handoff_update({"message": {
                         "message_id": 9876, "chat": {"id": 123}, "reply_to_message": {
@@ -814,6 +821,299 @@ async def verify_handoff_presentation(*, public=True, metadata=True, summary_fai
                     await bot.close()
                     state.clear_public_conversation(author_id)
                     state.clear_ticket_channel_state(channel_id, delete_persisted=True)
+
+
+async def verify_requested_info_roundtrip():
+    import discord
+    from ysupport.bot.telegram_handoff_controller import TicketHandoffRegistrationPending
+
+    channel = _FakeDiscordChannel(7720)
+    channel.category = SimpleNamespace(id=1)
+    channel.guild = SimpleNamespace(id=2)
+    channel.name = "ticket-1651"
+    owner = SimpleNamespace(id=7721, name="requester", bot=False)
+    staff = SimpleNamespace(id=7722, name="staff", bot=False, guild_permissions=SimpleNamespace(administrator=True))
+    bot_user = SimpleNamespace(id=7723, name="ySupport", bot=True)
+
+    def image(ident):
+        return SimpleNamespace(id=ident, filename=f"{ident}.png", size=5, content_type="image/png",
+                               url=f"https://cdn.discordapp.com/attachments/1/{ident}/image.png")
+
+    messages = [SimpleNamespace(id=7800, author=owner, content="Could staff check my email?",
+                                attachments=[])]
+
+    async def history(*, limit, after=None, oldest_first=False):
+        rows = [m for m in messages if after is None or m.id > after.id]
+        for m in (rows if oldest_first else list(reversed(rows)))[:limit]:
+            yield m
+
+    async def fetch_message(message_id):
+        return next(m for m in messages if m.id == message_id)
+
+    async def send(content, **kwargs):
+        nonce = kwargs.get("nonce")
+        if nonce and nonce.startswith("ha:"):
+            assert not any(method == "sendMessage" and f"/{nonce[3:]}" in payload["text"]
+                           for method, payload in http.requests)
+        msg = SimpleNamespace(id=messages[-1].id + 1, author=bot_user, content=content, attachments=[],
+                              reference=kwargs.get("reference"), nonce=nonce)
+        messages.append(msg)
+        return msg
+
+    channel.history, channel.fetch_message, channel.send = history, fetch_message, send
+    lookup = "What’s their email address?"
+    ask_address = "Ask what email address they used."
+    ask_screenshot = "Can you ask them for a screenshot of the inbox search?"
+    finish = "Tell the user the team confirmed receipt."
+    progress = "Let them know we’re checking with security."
+    ask_date = "Ask which day the team should check."
+    acknowledgment = "Thanks, I’ll take a look."
+
+    class Executor:
+        def __init__(self):
+            self.calls = []
+
+        async def execute_turn(self, request, hooks=None):
+            self.calls.append(request.aggregated_text)
+            assert request.turn_source == TELEGRAM_HANDOFF_TURN_SOURCE
+            assert hooks.send_progress_update is None
+            known_address = any("requester@example.test" in row["content"] for row in request.current_history)
+            action, answer, next_action = {
+                lookup: ("reply_in_telegram",
+                         "They used requester@example.test." if known_address else "The ticket has no sender address.",
+                         None),
+                ask_address: ("ask_user", "Which email address did you send it from?",
+                              "Check the reported sender address against the inbox."),
+                ask_screenshot: ("ask_user", "Can you share a screenshot of the inbox search?", None),
+                finish: ("close", "The team confirmed receipt.", None),
+                progress: ("update_user", "The team is checking your report.", None),
+                ask_date: ("ask_user", "Which day should the team check?", None),
+                acknowledgment: ("no_update", "", None),
+            }[request.aggregated_text]
+            return SimpleNamespace(
+                flow_outcome=TicketAgentFlowOutcome(
+                    raw_final_reply=answer, conversation_history=[], completed_agent_key=None,
+                    requires_human_handoff=False, handoff_reply_action=action, next_staff_action=next_action,
+                ),
+                updated_job=request.investigation_job,
+            )
+
+    executor = Executor()
+
+    def make_bot():
+        client = TicketBot(intents=discord.Intents.none())
+        client._connection.user = bot_user
+        client.get_channel = lambda ident: channel if ident == channel.id else None
+        client.investigation_executor = executor
+        return client
+
+    async def telegram_reply(bot, parent_id, message_id, text, **parent_fields):
+        await bot.telegram_handoffs._handle_telegram_handoff_update({"message": {
+            "chat": {"id": 123}, "message_id": message_id, "text": text,
+            "reply_to_message": {"message_id": parent_id, **parent_fields},
+        }})
+
+    async def discord_message(bot, author, content, *, attachments=()):
+        msg = SimpleNamespace(id=messages[-1].id + 1, author=author, content=content,
+                              channel=channel, reference=None, attachments=list(attachments), reply=send)
+        messages.append(msg)
+        await bot.on_message(msg)
+        return msg
+
+    with (
+        TelegramHttpFixture(held_method=None) as http,
+        patch.object(config, "CATEGORY_CONTEXT_MAP", {1: "yearn"}),
+        patch.object(config, "TELEGRAM_BOT_TOKEN", "900:fixture"),
+        patch("ysupport.bot.client.discord.TextChannel", _FakeDiscordChannel),
+        patch("ysupport.bot.discord_support_runtime.summarize_handoff_summary", return_value=None),
+    ):
+        bot = make_bot()
+        try:
+            state.remember_ticket_owner_user_id(channel.id, owner.id)
+            state.mark_ticket_channel_stopped(channel.id, reason="staff_takeover")
+            state.remember_team_handoff_notice(channel.id, state.TeamHandoffNotice("123", 7900, "Check email", "Notice"))
+            async def reopen(bot, parent_id, *, chat_id=123):
+                await bot.telegram_handoffs._handle_telegram_handoff_update({"callback_query": {
+                    "id": "reopen", "data": f"reopen_ticket:{channel.id}", "message": {
+                        "message_id": parent_id, "chat": {"id": chat_id},
+                    },
+                }})
+
+            def notice_is(status):
+                saved = state.team_handoff_notice_by_channel.get(channel.id)
+                return saved is not None and saved.status == status
+
+            await telegram_reply(bot, 7900, 7899, lookup)
+            await eventually(lambda: notice_is("open"))
+            assert len(messages) == 1
+            assert not any(row["content"] == "The ticket has no sender address."
+                           for row in state.conversation_threads.get(channel.id, []))
+            assert any(method == "sendMessage" and payload["reply_to_message_id"] == 7899
+                       and payload["text"] == "The ticket has no sender address." for method, payload in http.applied)
+
+            await telegram_reply(bot, 7900, 7901, ask_address)
+            await eventually(lambda: notice_is("awaiting_user"))
+            assert messages[-1].content == "Which email address did you send it from?"
+
+            path = state._TICKET_STATE_DIR / f"{channel.id}.json"
+            await bot.close()
+            blank = SimpleNamespace(id=messages[-1].id + 1, author=owner, content="Old answer", attachments=[])
+            messages.append(blank)
+            bot.telegram_handoffs.record_ticket_followup(SimpleNamespace(**vars(blank), channel=channel))
+            state.team_handoff_notice_by_channel[channel.id].answer_id = blank.id
+            blank.content = ""
+            assert state.persist_ticket_state(channel.id)
+            with patch.object(state, "persist_ticket_state", return_value=True):
+                state.clear_ticket_channel_state(channel.id)
+            first_part = SimpleNamespace(id=messages[-1].id + 1, author=owner, content="One sec.", attachments=[])
+            answer = SimpleNamespace(id=first_part.id + 1, author=owner,
+                                     content="I sent it from requester@example.test.", attachments=[])
+            messages.extend([first_part, answer])
+            bot = make_bot()
+            assert state.hydrate_persisted_ticket_work() == (1, [])
+            assert json.loads(path.read_text())["team_handoff_notice"]["status"] == "awaiting_user"
+            with patch.object(channel, "send", wraps=send) as discord_send:
+                await bot.telegram_handoffs._resume_pending_telegram_handoff_replies()
+                discord_send.assert_awaited_once()
+                assert discord_send.await_args.kwargs["reference"].message_id == first_part.id
+            await eventually(lambda: notice_is("open"))
+            first_update, sent = [payload for method, payload in http.applied if method == "sendMessage"
+                                  and payload.get("reply_to_message_id") == 7900]
+            assert "One sec." in first_update["text"]
+            assert not any(row["content"] == "Old answer" for row in state.conversation_threads[channel.id])
+            assert "User replied" in sent["text"] and "Reply here with what you find." in sent["text"]
+            assert sent["text"].index("Check the reported sender") < sent["text"].index("requester@example.test")
+            assert "requester@example.test" in sent["text"] and f"/2/{channel.id}/{answer.id}" in sent["text"]
+            notice = state.team_handoff_notice_by_channel[channel.id]
+            assert notice.status == "open" and notice.telegram_message_id == 7900
+            answer_notice_id = notice.followup_telegram_ids[-1]
+            assert channel.id in state.stopped_channels and executor.calls == [lookup, ask_address]
+            await telegram_reply(bot, 7900, 7901, ask_address)
+            assert notice.status == "open"
+
+            before_lookup = len(messages)
+            await telegram_reply(bot, answer_notice_id, 9400, lookup)
+            await eventually(lambda: notice_is("open"))
+            assert len(messages) == before_lookup
+            assert any(method == "sendMessage" and payload["reply_to_message_id"] == 9400
+                       and payload["text"] == "They used requester@example.test." for method, payload in http.applied)
+            await discord_message(bot, owner, "Here are four screenshots.", attachments=[image(i) for i in range(9401, 9405)])
+            await telegram_reply(bot, 7900, 9450, progress)
+            await eventually(lambda: notice_is("open"))
+            assert messages[-1].content == "The team is checking your report."
+            await discord_message(bot, owner, "This is the newest screenshot.", attachments=[image(9461)])
+            assert [item["attachment_id"] for item in state.team_handoff_notice_by_channel[channel.id].followup_attachments] == [9461]
+            before_ack = len(messages), sum(method == "sendMessage" for method, _ in http.applied)
+            with patch.object(bot.telegram_handoffs, "_wake_delivery_worker"):
+                await telegram_reply(bot, 7900, 9470, acknowledgment)
+                await telegram_reply(bot, 7900, 9480, ask_screenshot)
+            assert any(method == "sendMessage" and payload.get("reply_to_message_id") == 9480
+                       and "Please send yours again" in payload["text"] for method, payload in http.applied)
+            await bot.telegram_handoffs._resume_pending_telegram_handoff_replies()
+            await eventually(lambda: notice_is("open"))
+            assert (before_ack[0], before_ack[1] + 1) == (
+                len(messages), sum(method == "sendMessage" for method, _ in http.applied))
+
+            await telegram_reply(bot, answer_notice_id, 9500, ask_screenshot)
+            await eventually(lambda: notice_is("awaiting_user"))
+            assert messages[-1].content == "Can you share a screenshot of the inbox search?"
+            sends_before = sum(method == "sendMessage" for method, _ in http.requests)
+            http.held_method = "sendMessage"
+            attached = await discord_message(bot, owner, "", attachments=[image(9570)])
+            await eventually(http.entered.is_set)
+            assert json.loads(path.read_text())["team_handoff_notice"]["status"] == "forwarding_answer"
+            await bot.close()
+            attached.attachments.clear()
+            messages.append(SimpleNamespace(id=messages[-1].id + 1, author=owner,
+                                            content="I removed the image while checking it.", attachments=[]))
+            http.release.set()
+            await eventually(http.finished.is_set)
+            orphan_id = 9000 + len(http.requests)
+            orphan_url = f"https://discord.com/channels/2/{channel.id}/{attached.id}"
+            orphan_entities = [{"type": "text_link", "url": orphan_url}]
+            http.held_method = None
+            with patch.object(state, "persist_ticket_state", return_value=True):
+                state.clear_ticket_channel_state(channel.id)
+            bot = make_bot()
+            assert state.hydrate_persisted_ticket_work() == (1, [])
+            try:
+                await telegram_reply(bot, orphan_id, 9600, finish, **{"from": {"id": 900}, "entities": orphan_entities})
+            except TicketHandoffRegistrationPending:
+                pass
+            else:
+                raise AssertionError("Staff reply was consumed before handoff recovery claimed its notice")
+            await bot.telegram_handoffs._resume_pending_telegram_handoff_replies()
+            await eventually(lambda: state.team_handoff_notice_by_channel[channel.id].status == "open")
+            assert sum(method == "sendMessage" for method, _ in http.requests) == sends_before + 1
+            assert any(method == "editMessageText" and f"/2/{channel.id}/{attached.id}" in payload["text"]
+                       for method, payload in http.applied)
+            assert len([m for m in messages if m.author is bot_user and m.nonce == f"ha:{attached.id}"]) == 1
+
+            await telegram_reply(bot, orphan_id, 9600, finish, **{"from": {"id": 901}, "entities": orphan_entities})
+            assert notice_is("open")
+            await telegram_reply(bot, orphan_id, 9600, finish, **{"from": {"id": 900}, "entities": orphan_entities})
+            await eventually(lambda: channel.id not in state.team_handoff_notice_by_channel)
+            assert executor.calls == [lookup, ask_address, lookup, progress, acknowledgment, ask_screenshot, finish]
+            assert any(row["content"] == answer.content for row in state.conversation_threads[channel.id])
+            assert channel.id in state.stopped_channels
+            assert json.loads(path.read_text())["reopenable_handoff"] == 7900
+
+            await reopen(bot, 7900, chat_id=321)
+            await reopen(bot, 7899)
+            assert channel.id not in state.team_handoff_notice_by_channel
+            await discord_message(bot, owner, "I have a separate follow-up.")
+            http.held_method = "sendMessage"
+            http.entered.clear()
+            http.release.clear()
+            await asyncio.wait_for(reopen(bot, 7900), timeout=1)
+            try:
+                await eventually(http.entered.is_set)
+                await discord_message(bot, staff, "I’ll look at this in a moment.")
+                await asyncio.wait_for(reopen(bot, 7900), timeout=1)
+                assert any(method == "answerCallbackQuery" and payload["text"] == "The handoff is already being prepared."
+                           for method, payload in http.applied)
+                assert not state.team_handoff_notice_by_channel.get(channel.id)
+            finally:
+                http.release.set()
+            await eventually(lambda: notice_is("open"))
+            reopened = state.team_handoff_notice_by_channel[channel.id]
+            assert reopened.telegram_message_id != 7900 and "I have a separate follow-up." in reopened.message_text
+            await reopen(bot, 7900)
+            assert state.team_handoff_notice_by_channel[channel.id] is reopened
+            assert any(method == "sendMessage" and payload.get("reply_to_message_id") == reopened.telegram_message_id
+                       and payload["text"] == "This is the active handoff." for method, payload in http.applied)
+
+            await telegram_reply(bot, reopened.telegram_message_id, 9800, ask_date)
+            await eventually(lambda: notice_is("awaiting_user"))
+            http.entered.clear()
+            http.release.clear()
+            serialized = "0x01f8" + "0" * 160
+            raw_discord_reply = f"Please check Dec 13. {serialized}"
+            await discord_message(bot, owner, raw_discord_reply)
+            try:
+                await eventually(http.entered.is_set)
+                assert serialized not in http.requests[-1][1]["text"]
+                await bot.telegram_handoffs._handle_telegram_handoff_update({"callback_query": {
+                    "id": "dismiss-during-forwarding", "data": "dismiss_handoff",
+                    "message": {"chat": {"id": 123}, "message_id": reopened.telegram_message_id},
+                }})
+                assert any(method == "answerCallbackQuery" and payload["text"].startswith("Handoff dismissed")
+                           for method, payload in http.applied)
+            finally:
+                http.release.set()
+            await eventually(lambda: channel.id not in state.team_handoff_notice_by_channel)
+            saved = json.loads(path.read_text())
+            assert any(row["content"] == raw_discord_reply for row in saved["history"])
+            assert saved["stopped"] and executor.calls[-1] == ask_date
+            return {"restored_wait": True, "same_notice": True, "attachment_link": True,
+                    "uncertain_send_edited_in_place": True, "later_handoff": True,
+                    "dismiss_during_forwarding": True, "staff_lookup_private": True,
+                    "progress_kept_open": True, "plain_language_close": True, "split_user_answer_forwarded": True,
+                    "recovered_unconfirmed_reply_target": True, "busy_reply_feedback": True,
+                    "sensitive_excerpt_omitted": True}
+        finally:
+            await bot.close()
+            state.clear_ticket_channel_state(channel.id, delete_persisted=True)
 
 
 async def verify_ordinary_staff_path(*, summon):
@@ -871,6 +1171,10 @@ async def main(artifact):
         report["scenarios"]["polling"] = {"ok": True, **await verify_polling_cancellation()}
     except Exception as exc:
         report["scenarios"]["polling"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    try:
+        report["scenarios"]["requested_info_roundtrip"] = {"ok": True, **await verify_requested_info_roundtrip()}
+    except Exception as exc:
+        report["scenarios"]["requested_info_roundtrip"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
     for name, summon in (("ordinary_staff_takeover", False), ("ordinary_staff_summon", True)):
         try:
             report["scenarios"][name] = {"ok": True, **await verify_ordinary_staff_path(summon=summon)}

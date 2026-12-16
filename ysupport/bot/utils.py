@@ -1,5 +1,4 @@
 import asyncio
-import logging
 from typing import Union
 
 import discord
@@ -47,7 +46,7 @@ async def send_long_message(
     reference: discord.MessageReference | None = None,
     nonce: str | None = None,
 ):
-    """Send every Discord chunk, raising if delivery is incomplete."""
+    """Send every Discord chunk and return the first message."""
     reply_kwargs = {"reference": reference, "mention_author": False} if reference is not None else {}
     if nonce is not None:
         if len(text) > config.MAX_DISCORD_MESSAGE_LENGTH:
@@ -56,13 +55,15 @@ async def send_long_message(
 
     chunks = split_long_message(text)
     channel = target.channel if isinstance(target, discord.Message) else target
+    first_message = None
     for idx, chunk in enumerate(chunks):
         if idx == 0:
             if isinstance(target, discord.Message):
-                await target.reply(chunk, view=view, suppress_embeds=True)
+                first_message = await target.reply(chunk, view=view, suppress_embeds=True)
             else:
-                await target.send(chunk, view=view, suppress_embeds=True, **reply_kwargs)
+                first_message = await target.send(chunk, view=view, suppress_embeds=True, **reply_kwargs)
         else:
             await channel.send(chunk, suppress_embeds=True, **reply_kwargs)
         if idx < len(chunks) - 1:
             await asyncio.sleep(0.3)
+    return first_message

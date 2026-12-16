@@ -45,11 +45,15 @@ _VAGUE_TEAM_REPLIES = {
 }
 
 DISMISS_HANDOFF_CALLBACK_DATA = "dismiss_handoff"
+REOPEN_TICKET_HANDOFF_PREFIX = "reopen_ticket:"
 _DISMISS_HANDOFF_BUTTON_TEXT = "Dismiss and handle in Discord"
-_REPLY_ENABLED_FOOTER = (
+_TICKET_REPLY_INSTRUCTIONS = (
     "Reply to this message with what I should tell the user or do next. "
     "Your reply will be used for the next ticket update. "
     "To dismiss the handoff and handle the ticket in Discord, click the button below. "
+)
+_REPLY_ENABLED_FOOTER = "Reply here to update the ticket."
+_LEGACY_REPLY_ENABLED_FOOTER = _TICKET_REPLY_INSTRUCTIONS + (
     "The first reply or button action closes the handoff."
 )
 _PUBLIC_REPLY_ENABLED_FOOTER = (
@@ -126,8 +130,12 @@ def build_handoff_notice(
     lines = [link_line]
     if guild_id is not None:
         lines.append("")
-    lines.append(f"<b>Issue</b>: {html.escape(_summarize_text(summary))}")
-    lines.append(f"<b>Action</b>: {html.escape(_summarize_text(reason))}")
+    if is_public or not reply_enabled:
+        lines.append(f"<b>Issue</b>: {html.escape(_summarize_text(summary))}")
+        lines.append(f"<b>Action</b>: {html.escape(_summarize_text(reason))}")
+    else:
+        lines.extend(["<b>Action</b>", html.escape(_summarize_text(reason)), "",
+                      "<b>Context</b>", html.escape(_summarize_text(summary))])
     if verified_evidence and not is_public:
         lines.extend(["", "<b>Verified evidence</b>"])
         lines.extend(html.escape(_summarize_text(fact.replace("`", ""), limit=440)) for fact in verified_evidence[:3])
@@ -137,6 +145,15 @@ def build_handoff_notice(
     else:
         lines.append("Alert only. Respond in Discord. Telegram replies to this alert are ignored.")
     return "\n".join(lines)
+
+
+def build_ticket_answer_notice(*, channel_name: str, action: str, content: str, discord_url: str) -> str:
+    return "\n".join([
+        f"<b>#{html.escape(channel_name)} · User replied</b>", "", "<b>Action</b>",
+        html.escape(_summarize_text(action)), "Reply here with what you find.", "",
+        "<b>User update</b>", html.escape(_summarize_text(content, limit=400)), "",
+        f'<a href="{html.escape(discord_url, quote=True)}">View reply in Discord</a>',
+    ])
 
 
 def build_closed_handoff_notice(original_notice: str) -> str:
@@ -155,6 +172,17 @@ def build_pending_delivery_handoff_notice(original_notice: str) -> str:
         original_notice,
         "<i>Reply received. Delivering update...</i>",
     )
+
+
+def build_waiting_for_ticket_answer_notice(original_notice: str) -> str:
+    return _replace_handoff_footer(original_notice, "<i>Waiting for the user's answer in Discord.</i>")
+
+
+def build_active_ticket_handoff_notice(original_notice: str, *, answer_link: str | None = None) -> str:
+    footer = _REPLY_ENABLED_FOOTER
+    if answer_link is not None:
+        footer = f'<a href="{answer_link}">Read the user’s answer in Discord</a>\n\n{footer}'
+    return _replace_handoff_footer(original_notice, footer)
 
 
 def build_failed_delivery_handoff_notice(original_notice: str) -> str:
@@ -180,7 +208,7 @@ def build_dismissed_handoff_notice(original_notice: str) -> str:
 
 def replace_handoff_footer(original_notice: str, replacement: str) -> str:
     lines = original_notice.splitlines()
-    if lines and lines[-1].strip() in {_REPLY_ENABLED_FOOTER, _PUBLIC_REPLY_ENABLED_FOOTER}:
+    if lines and lines[-1].strip() in {_REPLY_ENABLED_FOOTER, _LEGACY_REPLY_ENABLED_FOOTER, _PUBLIC_REPLY_ENABLED_FOOTER}:
         lines[-1] = replacement
         return "\n".join(lines)
     return f"{original_notice}\n\n{replacement}"
@@ -335,20 +363,29 @@ async def edit_handoff_notice(
     message_text: str,
     dismiss_enabled: bool = False,
     missing_ok: bool = False,
+    raise_on_missing: bool = False,
+    reopen_ticket_id: int | None = None,
 ) -> bool:
     if _telegram_disabled_in_tests():
         return False
+    markup = _dismiss_markup() if dismiss_enabled else {"inline_keyboard": []}
+    if reopen_ticket_id is not None:
+        markup = {"inline_keyboard": [[{
+            "text": "Reopen", "callback_data": f"{REOPEN_TICKET_HANDOFF_PREFIX}{reopen_ticket_id}",
+        }]]}
     payload = {
         "chat_id": chat_id,
         "message_id": message_id,
         "text": message_text,
         "disable_web_page_preview": True,
         "parse_mode": "HTML",
-        "reply_markup": _dismiss_markup() if dismiss_enabled else {"inline_keyboard": []},
+        "reply_markup": markup,
     }
     try:
         response_payload = await _telegram_api_call("editMessageText", payload)
     except TelegramMessageNotFound:
+        if raise_on_missing:
+            raise
         return missing_ok
     except TelegramApiError as exc:
         logging.error("%s", exc, exc_info=True)

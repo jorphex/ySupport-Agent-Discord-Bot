@@ -46,6 +46,8 @@ while not (root/(key+".release")).exists():
  if time.monotonic()>deadline: raise RuntimeError("fixture gate timed out")
  time.sleep(.01)
 result={"answer":key,"requires_human_handoff":False,"handoff_reason":None,"handoff_kind":None,"evidence_summary":"isolated native process", "used_tools":[]}
+if request["current_turn_source"] == "telegram_team":
+ result.update(handoff_reply_action="close", next_staff_action=None)
 print(json.dumps({"type":"thread.started","thread_id":str(uuid.uuid4())}))
 print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":json.dumps(result)}}))
 '''
@@ -472,7 +474,10 @@ async def verify_telegram_concurrency(root):
                 reason="early stop fixture", status="pending_delivery", pending_reply_text="early")
             state.remember_team_handoff_notice(7409, early_notice)
             delivery = asyncio.create_task(bot.telegram_handoffs._run_handoff_delivery(
-                channel_id=7409, notice=early_notice, team_reply_text="early"))
+                7409, bot.telegram_handoffs._deliver_telegram_handoff_reply(
+                    channel_id=7409, notice=early_notice, team_reply_text="early",
+                ),
+            ))
             stopping = asyncio.create_task(stop_ticket_for_manual_support(7409))
             await asyncio.gather(delivery, stopping)
             assert delivery.result() is None and not (root / "early.started").exists()

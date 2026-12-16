@@ -379,11 +379,13 @@ def _find_team_handoff_notice(
     *,
     chat_id: str,
     message_id: int,
+    allow_answer_notice: bool = False,
 ) -> tuple[int | None, TeamHandoffNotice | None]:
     for channel_id, notice in team_handoff_notice_by_channel.items():
         if (
             notice.telegram_chat_id == chat_id
-            and notice.telegram_message_id == message_id
+            and (notice.telegram_message_id == message_id
+                 or (allow_answer_notice and message_id in notice.followup_telegram_ids))
         ):
             return channel_id, notice
     return None, None
@@ -465,7 +467,7 @@ async def _notify_handoff(
         is_public=source == "public",
         verified_evidence=verified_evidence,
     )
-    preparing = prepare_reply and source == "public" and can_reply
+    preparing = prepare_reply and can_reply
     if before_send is not None and not before_send():
         return None
     sent = await send_handoff_notice(
@@ -513,6 +515,7 @@ async def _send_ticket_handoff_notice(
     support_reply: str | None = None,
     verified_evidence: list[str] | None = None,
     before_send: Callable[[], bool] | None = None,
+    prepare_reply: bool = False,
 ) -> TelegramSentMessage | None:
     recent_user_messages = _recent_user_messages_for_handoff(channel_id, summary)
     known_facts = _handoff_known_facts(investigation_job)
@@ -528,6 +531,7 @@ async def _send_ticket_handoff_notice(
         known_facts=known_facts,
         verified_evidence=verified_evidence,
         before_send=before_send,
+        prepare_reply=prepare_reply,
     )
 
 
@@ -562,6 +566,7 @@ async def _run_internal_instruction_turn(
     attachments: list[dict[str, Any]],
     current_history_override: List[TResponseInputItem] | None = None,
     show_progress: bool = True,
+    turn_source: str = "internal_team",
 ) -> InternalInstructionTurnResult:
     investigation_job = deepcopy(get_or_create_ticket_investigation_job(channel_id))
     current_history = (
@@ -584,7 +589,7 @@ async def _run_internal_instruction_turn(
                 input_list=input_list,
                 current_history=current_history,
                 attachments=attachments,
-                turn_source="internal_team",
+                turn_source=turn_source,
                 turn_instruction=instruction_text,
                 run_context=run_context,
                 investigation_job=investigation_job,
@@ -597,6 +602,8 @@ async def _run_internal_instruction_turn(
         return InternalInstructionTurnResult(
             reply=strip_handoff_placeholder(worker_result.flow_outcome.raw_final_reply),
             conversation_history=worker_result.flow_outcome.conversation_history,
+            handoff_reply_action=worker_result.flow_outcome.handoff_reply_action,
+            next_staff_action=worker_result.flow_outcome.next_staff_action,
         )
     finally:
         if progress_reporter:
@@ -607,6 +614,8 @@ async def _run_internal_instruction_turn(
 class InternalInstructionTurnResult:
     reply: str
     conversation_history: List[TResponseInputItem]
+    handoff_reply_action: str | None = None
+    next_staff_action: str | None = None
 
 
 async def _execute_ticket_turn(

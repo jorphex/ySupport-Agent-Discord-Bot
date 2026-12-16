@@ -28,6 +28,7 @@ from ysupport.bot.state import (
     ticket_owner_user_id_by_channel,
 )
 from ysupport.execution.contracts import (
+    TELEGRAM_HANDOFF_TURN_SOURCE,
     TicketAgentFlowOutcome,
     TicketTurnRequest,
 )
@@ -117,6 +118,7 @@ class TicketFlowTests(TicketFlowTestCase):
                     await owner_followup(during_generation)
                 return SimpleNamespace(
                     flow_outcome=TicketAgentFlowOutcome(
+                        handoff_reply_action="update_user" if request.turn_source == TELEGRAM_HANDOFF_TURN_SOURCE else None,
                         raw_final_reply=staff_reply,
                         conversation_history=request.current_history
                         + [{"role": "assistant", "content": staff_reply}],
@@ -183,7 +185,7 @@ class TicketFlowTests(TicketFlowTestCase):
             self.assertEqual([item["url"] for item in requests[1].attachments], ["https://cdn.example/staff.png"])
             self.assertIn(channel_id, stopped_channels)
             self.assertEqual(stop_reasons_by_channel[channel_id], "staff_takeover")
-            self.assertNotIn(channel_id, team_handoff_notice_by_channel)
+            self.assertEqual(team_handoff_notice_by_channel[channel_id].status, "activating")
         finally:
             clear_ticket_channel_state(channel_id, delete_persisted=True)
 
@@ -400,6 +402,7 @@ class TicketFlowTests(TicketFlowTestCase):
                 requests.append(request)
                 return SimpleNamespace(
                     flow_outcome=TicketAgentFlowOutcome(
+                        handoff_reply_action="update_user",
                         raw_final_reply="The withdrawal is queued for signatures.",
                         conversation_history=request.current_history
                         + [
@@ -483,7 +486,7 @@ class TicketFlowTests(TicketFlowTestCase):
                 await bot.telegram_handoffs._resume_pending_telegram_handoff_replies()
 
             self.assertEqual(len(requests), 1)
-            self.assertEqual(requests[0].turn_source, "internal_team")
+            self.assertEqual(requests[0].turn_source, TELEGRAM_HANDOFF_TURN_SOURCE)
             self.assertEqual([item["url"] for item in requests[0].attachments], [item["url"] for item in attachments])
             self.assertIn(
                 {"role": "user", "content": "The queue also contains another detail."},
@@ -503,11 +506,11 @@ class TicketFlowTests(TicketFlowTestCase):
             self.assertEqual(
                 channel.sent_messages, ["The withdrawal is queued for signatures."]
             )
-            self.assertNotIn(channel_id, team_handoff_notice_by_channel)
+            self.assertEqual(team_handoff_notice_by_channel[channel_id].status, "activating")
             payload = state._read_json(state._TICKET_STATE_DIR / f"{channel_id}.json")
             self.assertTrue(payload["stopped"])
             self.assertEqual(payload["stop_reason"], "staff_takeover")
-            self.assertIsNone(payload["team_handoff_notice"])
+            self.assertEqual(payload["team_handoff_notice"]["status"], "activating")
             with (
                 patch.object(config, "CATEGORY_CONTEXT_MAP", {1: "yearn"}),
                 patch('ysupport.bot.client.discord.TextChannel', _FakeDiscordChannel),

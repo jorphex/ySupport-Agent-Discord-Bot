@@ -20,12 +20,16 @@ except ModuleNotFoundError:
 
 SpecialtyKey = Literal["data", "docs", "bug"]
 TeamHandoffNoticeStatus = Literal[
+    "activating",
     "open",
     "pending_delivery",
     "posting",
+    "posting_team_reply",
     "review",
     "delivered_pending_close",
     "dismissed_pending_edit",
+    "awaiting_user",
+    "forwarding_answer",
 ]
 InvestigationMode = Literal[
     "idle",
@@ -87,6 +91,14 @@ class TeamHandoffNotice:
     delivery_digest: str | None = None
     delivery_after_id: int | None = None
     delivery_source_id: int | None = None
+    telegram_reply_id: int | None = None
+    question_id: int | None = None
+    answer_id: int | None = None
+    followup_telegram_ids: list[int] = field(default_factory=list)
+    unconfirmed_answer_ids: list[int] = field(default_factory=list)
+    delivery_action: str | None = None
+    next_staff_action: str | None = None
+    pending_reply_reference: str | None = None
 
 
 @dataclass
@@ -246,6 +258,7 @@ last_bot_reply_ts_by_channel: Dict[int, datetime] = {}
 # Ticket opener / customer associated with the ticket channel
 ticket_owner_user_id_by_channel: Dict[int, int] = {}
 team_handoff_notice_by_channel: Dict[int, TeamHandoffNotice] = {}
+reopenable_handoff_by_channel: dict[int, int] = {}
 
 _DISCORD_STATE_ROOT = Path(config.TICKET_EXECUTION_STATE_ROOT) / "discord_state"
 _TICKET_STATE_DIR = _DISCORD_STATE_ROOT / "tickets"
@@ -427,6 +440,9 @@ def hydrate_ticket_state(channel_id: int, *, payload: dict[str, Any] | None = No
                 reset_ticket_codex_session(channel_id)
     handoff_payload = payload.get("team_handoff_notice")
     history_offsets = payload.get("history_discord_offsets")
+    reopenable_handoff = payload.get("reopenable_handoff")
+    if type(reopenable_handoff) is int and reopenable_handoff > 0:
+        reopenable_handoff_by_channel[channel_id] = reopenable_handoff
     if isinstance(handoff_payload, dict):
         handoff_message_id = handoff_payload.get("telegram_message_id")
         handoff_chat_id = handoff_payload.get("telegram_chat_id")
@@ -454,6 +470,16 @@ def hydrate_ticket_state(channel_id: int, *, payload: dict[str, Any] | None = No
                 delivery_digest=handoff_payload.get("delivery_digest"),
                 delivery_after_id=handoff_payload.get("delivery_after_id"),
                 delivery_source_id=handoff_payload.get("delivery_source_id"),
+                telegram_reply_id=handoff_payload.get("telegram_reply_id"),
+                question_id=handoff_payload.get("question_id"),
+                answer_id=handoff_payload.get("answer_id"),
+                followup_telegram_ids=[ident for ident in handoff_payload.get("followup_telegram_ids", [])
+                                       if type(ident) is int],
+                unconfirmed_answer_ids=[ident for ident in handoff_payload.get("unconfirmed_answer_ids", [])
+                                        if type(ident) is int],
+                delivery_action=handoff_payload.get("delivery_action"),
+                next_staff_action=_normalize_optional_text(handoff_payload.get("next_staff_action")),
+                pending_reply_reference=_normalize_optional_text(handoff_payload.get("pending_reply_reference")),
             )
     if isinstance(history_offsets, dict):
         count = len(conversation_threads[channel_id])
@@ -569,6 +595,8 @@ def persist_ticket_state(channel_id: int) -> bool:
             payload["business_redirect_earlier_texts"] = list(redirect.earlier_texts)
     if message_ids := initial_ticket_message_ids.get(channel_id):
         payload["initial_ticket_message_ids"] = sorted(message_ids)
+    if reopenable_handoff := reopenable_handoff_by_channel.get(channel_id):
+        payload["reopenable_handoff"] = reopenable_handoff
     return _write_json(_TICKET_STATE_DIR / f"{channel_id}.json", payload)
 
 
@@ -596,6 +624,7 @@ def clear_ticket_channel_state(
     keep_stopped: bool = False,
     stop_reason: TicketStopReason | None = None,
     preserve_ticket_owner: bool = False,
+    preserve_history: bool = False,
     delete_persisted: bool = False,
 ) -> bool:
     preserved_ticket_owner_user_id = (
@@ -608,8 +637,9 @@ def clear_ticket_channel_state(
         if keep_stopped
         else None
     )
-    conversation_threads.pop(channel_id, None)
-    history_discord_offsets_by_channel.pop(channel_id, None)
+    if not preserve_history:
+        conversation_threads.pop(channel_id, None)
+        history_discord_offsets_by_channel.pop(channel_id, None)
     ticket_investigation_jobs.pop(channel_id, None)
     pending_messages.pop(channel_id, None)
     pending_attachments_by_channel.pop(channel_id, None)
@@ -625,6 +655,7 @@ def clear_ticket_channel_state(
     notice = team_handoff_notice_by_channel.get(channel_id)
     if not (keep_stopped and notice is not None and notice.status == "dismissed_pending_edit"):
         team_handoff_notice_by_channel.pop(channel_id, None)
+    reopenable_handoff_by_channel.pop(channel_id, None)
     channels_awaiting_initial_button_press.discard(channel_id)
     pending_business_redirects.pop(channel_id, None)
     initial_ticket_prompt_by_channel.pop(channel_id, None)
@@ -663,11 +694,13 @@ def stop_ticket_channel(
     channel_id: int,
     *,
     reason: TicketStopReason = "manual_stop",
+    preserve_history: bool = False,
 ) -> bool:
     return clear_ticket_channel_state(
         channel_id,
         keep_stopped=True,
         stop_reason=reason,
+        preserve_history=preserve_history,
         delete_persisted=False,
     )
 
@@ -739,27 +772,48 @@ def remember_team_handoff_followup(
     persist_ticket_state(channel_id)
 
 
-def clear_team_handoff_notice(channel_id: int) -> None:
-    if team_handoff_notice_by_channel.pop(channel_id, None) is not None:
-        persist_ticket_state(channel_id)
+def clear_team_handoff_notice(channel_id: int, *, reopenable: bool = False) -> bool:
+    notice = team_handoff_notice_by_channel.pop(channel_id, None)
+    if notice is None:
+        return True
+    previous = reopenable_handoff_by_channel.get(channel_id)
+    if reopenable:
+        reopenable_handoff_by_channel[channel_id] = notice.telegram_message_id
+    if persist_ticket_state(channel_id):
+        return True
+    if reopenable:
+        if previous is None:
+            reopenable_handoff_by_channel.pop(channel_id, None)
+        else:
+            reopenable_handoff_by_channel[channel_id] = previous
+        team_handoff_notice_by_channel[channel_id] = notice
+    return False
 
 
 def mark_team_handoff_notice_pending_delivery(
     channel_id: int,
     *,
     reply_text: str,
+    telegram_reply_id: int,
+    reply_reference: str | None = None,
 ) -> bool:
     notice = team_handoff_notice_by_channel.get(channel_id)
     if notice is None:
         return False
     previous_status = notice.status
     previous_reply_text = notice.pending_reply_text
+    previous_reply_id = notice.telegram_reply_id
+    previous_reference = notice.pending_reply_reference
+    notice.pending_reply_reference = reply_reference
     notice.status = "pending_delivery"
     notice.pending_reply_text = reply_text
+    notice.telegram_reply_id = telegram_reply_id
     if persist_ticket_state(channel_id):
         return True
     notice.status = previous_status
     notice.pending_reply_text = previous_reply_text
+    notice.telegram_reply_id = previous_reply_id
+    notice.pending_reply_reference = previous_reference
     return False
 
 
@@ -768,7 +822,7 @@ def mark_team_handoff_notice_delivered(channel_id: int) -> bool:
     if notice is None:
         return False
     notice.status = "delivered_pending_close"
-    return persist_ticket_state(channel_id)
+    return mark_ticket_channel_stopped(channel_id, reason="staff_takeover")
 
 
 def is_ticket_waiting_for_team(channel_id: int) -> bool:
@@ -962,6 +1016,14 @@ def _serialize_team_handoff_notice(
         "delivery_digest": notice.delivery_digest,
         "delivery_after_id": notice.delivery_after_id,
         "delivery_source_id": notice.delivery_source_id,
+        "telegram_reply_id": notice.telegram_reply_id,
+        "question_id": notice.question_id,
+        "answer_id": notice.answer_id,
+        "followup_telegram_ids": notice.followup_telegram_ids,
+        "unconfirmed_answer_ids": notice.unconfirmed_answer_ids,
+        "delivery_action": notice.delivery_action,
+        "next_staff_action": notice.next_staff_action,
+        "pending_reply_reference": notice.pending_reply_reference,
         "followup_attachments": [
             dict(attachment) for attachment in notice.followup_attachments
         ],

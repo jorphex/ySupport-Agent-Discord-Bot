@@ -43,7 +43,6 @@ from ysupport.bot.discord_support_runtime import (
     _notify_handoff,
     _public_workflow_name,
     _queue_ticket_source,
-    _record_waiting_for_team_followup,
     _refresh_discord_attachment_urls,
     _remember_sent_handoff_notice,
     _restore_active_ticket_payload,
@@ -1328,7 +1327,7 @@ class TicketBot(discord.Client):
                 and stop_reasons_by_channel.get(channel_id) == "staff_takeover"
                 and channel_id in team_handoff_notice_by_channel
             ):
-                _record_waiting_for_team_followup(channel_id, message)
+                self.telegram_handoffs.record_ticket_followup(message)
             logging.info(
                 "Ignoring ticket message in %s from %s. owner=%s stopped=%s staff=%s",
                 channel_id,
@@ -1443,8 +1442,8 @@ class TicketBot(discord.Client):
             return
 
         if action == "process" and is_ticket_waiting_for_team(channel_id):
-            _record_waiting_for_team_followup(channel_id, message)
-            if _should_ack_waiting_for_team(channel_id):
+            requesting_info = self.telegram_handoffs.record_ticket_followup(message)
+            if not requesting_info and _should_ack_waiting_for_team(channel_id):
                 try:
                     await message.channel.send(
                         _waiting_for_team_reply(),

@@ -46,9 +46,9 @@ def is_ticket_support_staff(user: discord.abc.User) -> bool:
 
 
 async def take_over_ticket_for_staff(channel_id: int) -> bool:
-    if not has_team_handoff_context(channel_id):
-        return await stop_ticket_for_manual_support(channel_id)
     reason = stop_reasons_by_channel.get(channel_id)
+    if not has_team_handoff_context(channel_id) and reason != "staff_takeover":
+        return await stop_ticket_for_manual_support(channel_id)
     has_handoff = channel_id in team_handoff_notice_by_channel
     # Staff participation pauses automation without resolving an outstanding handoff.
     # An explicit stop must remain stronger than a later staff acknowledgement.

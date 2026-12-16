@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
 import logging
@@ -15,12 +15,12 @@ from weakref import WeakValueDictionary
 from ysupport import stats
 from ysupport.execution.codex_support_home import prepare_codex_support_home, prune_codex_support_caches
 from ysupport.execution.codex_support_contract import (
-    CODEX_SUPPORT_RESULT_SCHEMA,
     SignedTransactionSafetyViolation,
     SupportTurnRequest,
     SupportTurnResult,
     support_result_to_transport_result,
     verify_support_turn_result,
+    support_result_schema,
 )
 from ysupport.execution.codex_support_sessions import (
     CodexSupportSessionManager,
@@ -46,6 +46,7 @@ from ysupport.execution.executor import (
     TicketExecutionNonFallbackError,
 )
 from ysupport.execution.context import merge_explicit_evidence
+from ysupport.execution.contracts import TELEGRAM_HANDOFF_TURN_SOURCE
 from ysupport.execution.internal_rpc import InternalRpcServer
 from ysupport.execution.verified_evidence import ground_material_claims
 from ysupport.execution.transport import (
@@ -378,6 +379,8 @@ class CodexSupportTicketExecutionJsonEndpoint:
             )
 
     async def _execute_admitted_turn(self, request, hooks, conversation_key, timings):
+        # Telegram and Discord share the execution lock, but Discord must not resume a private team turn.
+        session_manager = self.session_manager if request.turn_source != TELEGRAM_HANDOFF_TURN_SOURCE else None
         setup_started = monotonic()
         workspace = TicketExecutionWorkspace(
             artifact_dir=self.artifact_dir or None,
@@ -397,7 +400,7 @@ class CodexSupportTicketExecutionJsonEndpoint:
                     support_request.support_state["internal_rpc"] = internal_rpc.description
                     workflow_context = support_request.support_state.get("workflow_context", {})
                     session_record = (
-                        self.session_manager.load_for_turn(
+                        session_manager.load_for_turn(
                             conversation_key=conversation_key,
                             requested_intent=support_request.requested_intent,
                             guardrail_profile=workflow_context.get("guardrail_profile"),
@@ -405,7 +408,7 @@ class CodexSupportTicketExecutionJsonEndpoint:
                                 support_request.support_state.get("human_handoff_active")
                             ),
                         )
-                        if self.session_manager is not None and conversation_key is not None
+                        if session_manager is not None and conversation_key is not None
                         else None
                     )
                     await prepare_support_request_attachments(
@@ -437,8 +440,8 @@ class CodexSupportTicketExecutionJsonEndpoint:
                                 for entry in hooks.steering.inputs
                             ):
                                 persist_session = False
-                                if self.session_manager is not None and conversation_key is not None:
-                                    self.session_manager.reset(conversation_key)
+                                if session_manager is not None and conversation_key is not None:
+                                    session_manager.reset(conversation_key)
                             updated_job = deserialize_investigation_job(request.investigation_job)
                             for entry in hooks.steering.consumed:
                                 request.aggregated_text += "\n" + entry.text
@@ -485,10 +488,10 @@ class CodexSupportTicketExecutionJsonEndpoint:
                                 raise
                             try:
                                 if (
-                                    self.session_manager is not None
+                                    session_manager is not None
                                     and conversation_key is not None
                                 ):
-                                    self.session_manager.reset(conversation_key)
+                                    session_manager.reset(conversation_key)
                                 rewrite_run_dir = (
                                     run_dir / "transaction-safety-rewrite"
                                 )
@@ -523,16 +526,22 @@ class CodexSupportTicketExecutionJsonEndpoint:
                         if grounded_result.answer != support_result.answer:
                             # A resumed turn should see the reply we sent, not the draft we replaced.
                             persist_session = False
-                            if self.session_manager is not None and conversation_key is not None:
-                                self.session_manager.reset(conversation_key)
+                            if session_manager is not None and conversation_key is not None:
+                                session_manager.reset(conversation_key)
+                            if grounded_result.handoff_reply_action in {"ask_user", "update_user", "close"}:
+                                grounded_result = replace(
+                                    grounded_result,
+                                    handoff_reply_action="reply_in_telegram",
+                                    answer=f"Please review before updating the ticket.\n\n{grounded_result.answer}",
+                                )
                         support_result = grounded_result
                     except Exception as exc:
                         if (
-                            self.session_manager is not None
+                            session_manager is not None
                             and conversation_key is not None
                             and session_record is not None
                         ):
-                            self.session_manager.record_failure(
+                            session_manager.record_failure(
                                 conversation_key=conversation_key,
                                 error_text=str(exc),
                             )
@@ -555,11 +564,11 @@ class CodexSupportTicketExecutionJsonEndpoint:
                 ).to_json()
             except Exception as exc:
                 if (
-                    self.session_manager is not None
+                    session_manager is not None
                     and conversation_key is not None
                     and session_record is not None
                 ):
-                    self.session_manager.record_failure(
+                    session_manager.record_failure(
                         conversation_key=conversation_key,
                         error_text=str(exc),
                         artifact_dir=(
@@ -570,7 +579,7 @@ class CodexSupportTicketExecutionJsonEndpoint:
 
             if (
                 persist_session
-                and self.session_manager is not None
+                and session_manager is not None
                 and conversation_key is not None
             ):
                 session_id = (
@@ -579,7 +588,7 @@ class CodexSupportTicketExecutionJsonEndpoint:
                     or bundle.resumed_session_id
                 )
                 if session_id is not None:
-                    self.session_manager.record_success(
+                    session_manager.record_success(
                         conversation_key=conversation_key,
                         session_id=session_id,
                         artifact_dir=str(exported_run_dir) if exported_run_dir else None,
@@ -708,7 +717,7 @@ def _build_codex_support_execution_bundle(
 
     support_request_path.write_text(support_request.to_json(), encoding="utf-8")
     response_schema_path.write_text(
-        json.dumps(CODEX_SUPPORT_RESULT_SCHEMA, indent=2, sort_keys=True),
+        json.dumps(support_result_schema(support_request), indent=2, sort_keys=True),
         encoding="utf-8",
     )
     if transaction_safety_rewrite:
@@ -870,7 +879,7 @@ def _codex_support_prompt(
         f"Response schema: {response_schema_path}\n"
         "Use the current JSON below directly; the files are identical snapshots.\n"
         f"Support request JSON:\n{support_request.to_json()}\n"
-        f"Response schema JSON:\n{json.dumps(CODEX_SUPPORT_RESULT_SCHEMA)}\n"
+        f"Response schema JSON:\n{json.dumps(support_result_schema(support_request))}\n"
         + (
             "ySupport MCP tools (use the matching callable; no full catalog listing needed):\n"
             "search_documentation: official docs; search_repo_context then fetch_repo_artifacts: source code.\n"
