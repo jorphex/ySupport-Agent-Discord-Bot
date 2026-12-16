@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -20,6 +20,8 @@ except ModuleNotFoundError:
 
 SpecialtyKey = Literal["data", "docs", "bug"]
 TeamHandoffNoticeStatus = Literal[
+    "opening",
+    "opening_uncertain",
     "activating",
     "open",
     "pending_delivery",
@@ -78,6 +80,24 @@ class InvestigationEvidence:
     withdrawal_target_vault: Optional[str] = None
 
 
+@dataclass(frozen=True)
+class QueuedTelegramReply:
+    message_id: int
+    text: str
+    reference: str | None = None
+    source_id: int | None = None
+
+
+@dataclass(frozen=True)
+class OpeningTeamHandoff:
+    summary: str
+    support_reply: str
+    verified_evidence: list[str]
+    discord_reply_id: int | None
+    source_ids: list[int] = field(default_factory=list)
+    revised: bool = False
+
+
 @dataclass
 class TeamHandoffNotice:
     telegram_chat_id: str
@@ -99,6 +119,11 @@ class TeamHandoffNotice:
     delivery_action: str | None = None
     next_staff_action: str | None = None
     pending_reply_reference: str | None = None
+    pending_reply_source_id: int | None = None
+    queued_replies: list[QueuedTelegramReply] = field(default_factory=list)
+    requester_update_ids: list[int] = field(default_factory=list)
+    relayed_requester_id: int = 0
+    opening: OpeningTeamHandoff | None = None
 
 
 @dataclass
@@ -422,23 +447,27 @@ def hydrate_ticket_state(channel_id: int, *, payload: dict[str, Any] | None = No
         channel_intent_after_button[channel_id] = intent
     if payload.get("bug_report_debounce"):
         bug_report_debounce_channels.add(channel_id)
+    handoff_payload = payload.get("team_handoff_notice")
     unfinished = payload.get("pending_ticket_input")
     if isinstance(unfinished, dict):
         text = unfinished.get("text")
-        if not payload.get("stopped") or (not text and stop_reasons_by_channel.get(channel_id) == "staff_takeover"):
+        staff_owned = stop_reasons_by_channel.get(channel_id) == "staff_takeover"
+        if not payload.get("stopped") or staff_owned and (not text or isinstance(handoff_payload, dict)):
             pending_attachments_by_channel[channel_id] = list(unfinished.get("attachments", []))
             if text:
                 pending_messages[channel_id] = str(text)
-                if intent and (sources := _deserialize_queued_ticket_sources(unfinished.get("sources"))):
+                if (intent or isinstance(handoff_payload, dict)) and (
+                    sources := _deserialize_queued_ticket_sources(unfinished.get("sources"))
+                ):
                     pending_ticket_sources[channel_id] = sources
-                    source_ids = {source.message_id for source in sources if source.message_id is not None}
-                    restored_initial_ticket_message_ids[channel_id] = source_ids
-                    initial_ticket_message_ids.setdefault(channel_id, set()).update(source_ids)
+                    if intent and not isinstance(handoff_payload, dict):
+                        source_ids = {source.message_id for source in sources if source.message_id is not None}
+                        restored_initial_ticket_message_ids[channel_id] = source_ids
+                        initial_ticket_message_ids.setdefault(channel_id, set()).update(source_ids)
                 first_input_id = unfinished.get("first_input_id")
                 if type(first_input_id) is int and first_input_id > 0:
                     deferred_ticket_reply_input_ids[channel_id] = first_input_id
                 reset_ticket_codex_session(channel_id)
-    handoff_payload = payload.get("team_handoff_notice")
     history_offsets = payload.get("history_discord_offsets")
     reopenable_handoff = payload.get("reopenable_handoff")
     if type(reopenable_handoff) is int and reopenable_handoff > 0:
@@ -448,7 +477,8 @@ def hydrate_ticket_state(channel_id: int, *, payload: dict[str, Any] | None = No
         handoff_chat_id = handoff_payload.get("telegram_chat_id")
         if history_offsets is None and handoff_payload.get("status") != "delivered_pending_close":
             history_offsets = handoff_payload.get("discord_history_offsets")
-        if handoff_message_id is not None and handoff_chat_id:
+        opening = handoff_payload.get("opening")
+        if handoff_message_id is not None and (handoff_chat_id or isinstance(opening, dict)):
             team_handoff_notice_by_channel[channel_id] = TeamHandoffNotice(
                 telegram_chat_id=str(handoff_chat_id),
                 telegram_message_id=int(handoff_message_id),
@@ -480,6 +510,26 @@ def hydrate_ticket_state(channel_id: int, *, payload: dict[str, Any] | None = No
                 delivery_action=handoff_payload.get("delivery_action"),
                 next_staff_action=_normalize_optional_text(handoff_payload.get("next_staff_action")),
                 pending_reply_reference=_normalize_optional_text(handoff_payload.get("pending_reply_reference")),
+                pending_reply_source_id=handoff_payload.get("pending_reply_source_id"),
+                opening=OpeningTeamHandoff(
+                    summary=opening.get("summary", ""),
+                    support_reply=opening.get("support_reply", ""),
+                    verified_evidence=list(opening.get("verified_evidence", [])),
+                    discord_reply_id=opening.get("discord_reply_id"),
+                    source_ids=[ident for ident in opening.get("source_ids", []) if type(ident) is int],
+                    revised=opening.get("revised") is True,
+                ) if isinstance(opening, dict) else None,
+                requester_update_ids=[ident for ident in handoff_payload.get("requester_update_ids", [])
+                                      if type(ident) is int],
+                relayed_requester_id=handoff_payload.get("relayed_requester_id") or 0,
+                queued_replies=[
+                    QueuedTelegramReply(
+                        row["message_id"], row["text"], _normalize_optional_text(row.get("reference")),
+                        row["source_id"] if type(row.get("source_id")) is int else None,
+                    )
+                    for row in handoff_payload.get("queued_replies", [])
+                    if isinstance(row, dict) and type(row.get("message_id")) is int and isinstance(row.get("text"), str)
+                ],
             )
     if isinstance(history_offsets, dict):
         count = len(conversation_threads[channel_id])
@@ -547,7 +597,7 @@ def _unfinished_ticket_input(channel_id: int) -> dict[str, Any] | None:
     payload = {"text": text, "attachments": attachments}
     if text and (first_input_id := deferred_ticket_reply_input_ids.get(channel_id)) is not None:
         payload["first_input_id"] = first_input_id
-    if active is None and channel_id in channel_intent_after_button:
+    if active is None and (channel_id in channel_intent_after_button or channel_id in team_handoff_notice_by_channel):
         sources = pending_ticket_sources.get(channel_id, [])
         if sources and all(source.message_id is not None and not source.carried_attachment for source in sources):
             payload["sources"] = [
@@ -742,6 +792,7 @@ def remember_team_handoff_followup(
     *,
     message_id: int | None = None,
     history_item: TResponseInputItem | None = None,
+    relay_requester_update: bool = False,
 ) -> None:
     notice = team_handoff_notice_by_channel.get(channel_id)
     if notice is None or notice.status == "dismissed_pending_edit":
@@ -759,6 +810,10 @@ def remember_team_handoff_followup(
     for source_id in [message_id, *(item.get("source_message_id") for item in attachments)]:
         if type(source_id) is int and source_id not in notice.discord_input_ids:
             notice.discord_input_ids.append(source_id)
+    if (relay_requester_update and type(message_id) is int and message_id > notice.relayed_requester_id
+        and message_id not in notice.requester_update_ids):
+        notice.requester_update_ids.append(message_id)
+        notice.requester_update_ids.sort()
     seen_urls = {
         str(attachment.get("url") or "").strip()
         for attachment in notice.followup_attachments
@@ -786,34 +841,7 @@ def clear_team_handoff_notice(channel_id: int, *, reopenable: bool = False) -> b
             reopenable_handoff_by_channel.pop(channel_id, None)
         else:
             reopenable_handoff_by_channel[channel_id] = previous
-        team_handoff_notice_by_channel[channel_id] = notice
-    return False
-
-
-def mark_team_handoff_notice_pending_delivery(
-    channel_id: int,
-    *,
-    reply_text: str,
-    telegram_reply_id: int,
-    reply_reference: str | None = None,
-) -> bool:
-    notice = team_handoff_notice_by_channel.get(channel_id)
-    if notice is None:
-        return False
-    previous_status = notice.status
-    previous_reply_text = notice.pending_reply_text
-    previous_reply_id = notice.telegram_reply_id
-    previous_reference = notice.pending_reply_reference
-    notice.pending_reply_reference = reply_reference
-    notice.status = "pending_delivery"
-    notice.pending_reply_text = reply_text
-    notice.telegram_reply_id = telegram_reply_id
-    if persist_ticket_state(channel_id):
-        return True
-    notice.status = previous_status
-    notice.pending_reply_text = previous_reply_text
-    notice.telegram_reply_id = previous_reply_id
-    notice.pending_reply_reference = previous_reference
+    team_handoff_notice_by_channel[channel_id] = notice
     return False
 
 
@@ -1024,6 +1052,11 @@ def _serialize_team_handoff_notice(
         "delivery_action": notice.delivery_action,
         "next_staff_action": notice.next_staff_action,
         "pending_reply_reference": notice.pending_reply_reference,
+        "pending_reply_source_id": notice.pending_reply_source_id,
+        "queued_replies": [asdict(reply) for reply in notice.queued_replies],
+        "requester_update_ids": notice.requester_update_ids,
+        "relayed_requester_id": notice.relayed_requester_id,
+        **({"opening": asdict(notice.opening)} if notice.opening is not None else {}),
         "followup_attachments": [
             dict(attachment) for attachment in notice.followup_attachments
         ],

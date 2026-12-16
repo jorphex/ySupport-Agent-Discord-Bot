@@ -136,6 +136,7 @@ class TicketFlowTests(TicketFlowTestCase):
         try:
             with (
                 patch.object(config, "CATEGORY_CONTEXT_MAP", {1: "yearn"}),
+                patch.object(bot.telegram_handoffs, "_wake_delivery_worker"),
                 patch('ysupport.bot.client.discord.TextChannel', _FakeDiscordChannel),
                 patch('ysupport.bot.client._build_staff_summon_history', return_value=recent_history),
                 patch('ysupport.bot.client.send_long_message', new=send_staff_reply),
@@ -187,6 +188,7 @@ class TicketFlowTests(TicketFlowTestCase):
             self.assertEqual(stop_reasons_by_channel[channel_id], "staff_takeover")
             self.assertEqual(team_handoff_notice_by_channel[channel_id].status, "activating")
         finally:
+            await bot.close()
             clear_ticket_channel_state(channel_id, delete_persisted=True)
 
     async def test_stopped_staff_summon_failure_stays_in_discord(self) -> None:

@@ -1,6 +1,5 @@
 import tests as _test_environment  # noqa: F401
 
-import asyncio
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -9,9 +8,8 @@ from unittest.mock import patch
 import discord
 
 from ysupport import config
+from ysupport.bot import state
 from ysupport.bot.state import (
-    active_ticket_executor_tasks,
-    active_ticket_payloads,
     BotRunContext,
     TicketInvestigationJob,
     TeamHandoffNotice,
@@ -20,9 +18,7 @@ from ysupport.bot.state import (
     get_or_create_ticket_investigation_job,
     is_ticket_waiting_for_team,
     last_bot_reply_ts_by_channel,
-    pending_attachments_by_channel,
     pending_messages,
-    pending_tasks,
     stopped_channels,
     team_handoff_notice_by_channel,
     ticket_owner_user_id_by_channel,
@@ -32,7 +28,6 @@ from ysupport.integrations.handoff import (
 )
 from ysupport.execution.contracts import (
     TicketAgentFlowOutcome,
-    TicketTurnRequest,
 )
 from ysupport.bot.client import (
     TicketBot,
@@ -91,8 +86,11 @@ class TicketFlowTests(TicketFlowTestCase):
                 patch('ysupport.bot.client.send_long_message', new=fake_send_long_message),
                 patch('ysupport.bot.discord_support_runtime.send_handoff_notice', return_value=None),
                 patch('ysupport.bot.client.discord.TextChannel', _FakeDiscordChannel),
+                patch.object(bot.telegram_handoffs, "_wake_delivery_worker"),
             ):
-                await bot.process_ticket_message(channel_id, run_context)
+                await bot.process_ticket_message(channel_id, run_context, skip_debounce=True)
+                self.assertIn("I’ll ask", fake_channel.sent_messages[0])
+                await bot.telegram_handoffs._resume_pending_telegram_handoff_replies()
 
             self.assertFalse(is_ticket_waiting_for_team(channel_id))
             self.assertEqual(
@@ -101,14 +99,49 @@ class TicketFlowTests(TicketFlowTestCase):
             )
             self.assertNotIn(channel_id, team_handoff_notice_by_channel)
             self.assertIn(
-                "couldn't send the internal team notification",
-                fake_channel.sent_messages[0],
+                "couldn’t confirm the team notification",
+                fake_channel.sent_messages[-1],
             )
             self.assertNotIn("I've notified", fake_channel.sent_messages[0])
         finally:
             clear_ticket_channel_state(channel_id, delete_persisted=True)
 
-    async def test_waiting_for_team_ticket_stores_followup_and_sends_parked_ack(
+    async def test_uncertain_initial_send_recovers_without_resending_telegram(self) -> None:
+        channel_id = 195
+        channel = _FakeDiscordChannel(channel_id)
+        bot = TicketBot(intents=discord.Intents.none())
+        bot.get_channel = lambda _id: channel
+        message = SimpleNamespace(content="One result. I’ll ask the support team to follow up in this ticket.")
+
+        async def edit(*, content):
+            message.content = content
+
+        async def fetch_message(message_id):
+            self.assertEqual(message_id, 888)
+            return message
+
+        message.edit = edit
+        channel.fetch_message = fetch_message
+        state.get_or_create_ticket_investigation_job(channel_id).mark_escalated_to_human()
+        state.remember_team_handoff_notice(channel_id, TeamHandoffNotice(
+            telegram_chat_id="123", telegram_message_id=0, reason="Review", status="opening_uncertain",
+            opening=state.OpeningTeamHandoff("Original question", "One result.", [], 888),
+        ))
+        with patch.object(state, "persist_ticket_state", return_value=True):
+            state.clear_ticket_channel_state(channel_id)
+        try:
+            self.assertEqual(state.hydrate_persisted_ticket_work(), (1, []))
+            with patch('ysupport.bot.telegram_handoff_controller._send_ticket_handoff_notice') as telegram_send:
+                await bot.telegram_handoffs._resume_pending_telegram_handoff_replies()
+            telegram_send.assert_not_awaited()
+            self.assertIn("One result. I couldn’t confirm", message.content)
+            self.assertNotIn(channel_id, team_handoff_notice_by_channel)
+            self.assertFalse(is_ticket_waiting_for_team(channel_id))
+        finally:
+            await bot.close()
+            clear_ticket_channel_state(channel_id, delete_persisted=True)
+
+    async def test_waiting_for_team_ticket_saves_requester_followup_for_delivery(
         self,
     ) -> None:
         channel_id = 94
@@ -157,11 +190,8 @@ class TicketFlowTests(TicketFlowTestCase):
                 conversation_threads[channel_id][-1]["content"],
                 "here are more details",
             )
-            self.assertEqual(len(fake_channel.sent_messages), 1)
-            self.assertIn(
-                "The team has already been notified",
-                fake_channel.sent_messages[0],
-            )
+            self.assertEqual(fake_channel.sent_messages, [])
+            self.assertEqual(team_handoff_notice_by_channel[channel_id].requester_update_ids, [message.id])
             self.assertEqual(
                 team_handoff_notice_by_channel[channel_id].followup_attachments,
                 [
@@ -242,7 +272,7 @@ class TicketFlowTests(TicketFlowTestCase):
         finally:
             clear_ticket_channel_state(channel_id, delete_persisted=True)
 
-    async def test_handoff_stays_durable_when_discord_confirmation_fails(
+    async def test_discord_delivery_failure_does_not_open_a_handoff(
         self,
     ) -> None:
         channel_id = 499
@@ -289,7 +319,7 @@ class TicketFlowTests(TicketFlowTestCase):
                         message_id=456,
                         message_text="notice",
                     ),
-                ),
+                ) as telegram_send,
                 patch('ysupport.bot.client.reset_ticket_codex_session') as reset_session,
             ):
                 await bot.process_ticket_message(
@@ -297,19 +327,13 @@ class TicketFlowTests(TicketFlowTestCase):
                     run_context,
                 )
 
-            self.assertTrue(is_ticket_waiting_for_team(channel_id))
-            self.assertIn(channel_id, team_handoff_notice_by_channel)
-            self.assertEqual(
-                conversation_threads[channel_id][-1]["content"],
-                "The team needs to review this.",
-            )
-            reset_session.assert_not_called()
+            self.assertFalse(is_ticket_waiting_for_team(channel_id))
+            self.assertNotIn(channel_id, team_handoff_notice_by_channel)
+            telegram_send.assert_not_awaited()
+            reset_session.assert_called_once_with(channel_id)
             self.assertEqual(
                 channel.sent_messages,
-                [
-                    "Your request reached the support team, but I couldn't deliver my "
-                    "complete response here. You can add more details while you wait."
-                ],
+                ["I couldn't deliver my complete response. Please continue with the support team here."],
             )
         finally:
             clear_ticket_channel_state(channel_id, delete_persisted=True)

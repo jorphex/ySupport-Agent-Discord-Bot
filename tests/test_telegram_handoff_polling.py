@@ -253,7 +253,7 @@ class TicketFlowTests(TicketFlowTestCase):
         try:
             with (
                 patch.object(config, "TELEGRAM_YSUPPORT_CHAT", "123"),
-                patch('ysupport.bot.state.persist_ticket_state', return_value=False),
+                patch('ysupport.bot.telegram_handoff_controller.persist_ticket_state', return_value=False),
                 patch.object(
                     bot.telegram_handoffs,
                     "_deliver_telegram_handoff_reply",
@@ -271,6 +271,56 @@ class TicketFlowTests(TicketFlowTestCase):
         finally:
             clear_ticket_channel_state(channel_id, delete_persisted=True)
             await bot.close()
+
+    async def test_shutdown_leaves_queued_replies_for_restart(self) -> None:
+        channel_id = 304
+        notice = TeamHandoffNotice("123", 456, "Review", requester_update_ids=[789])
+        team_handoff_notice_by_channel[channel_id] = notice
+        bot = TicketBot(intents=discord.Intents.none())
+        entered = asyncio.Event()
+        poll_entered, poll_cancelled, release_poll = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def hold_requester_update(*_args):
+            entered.set()
+            await asyncio.Future()
+
+        async def hold_poll(*_args):
+            poll_entered.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                poll_cancelled.set()
+                await release_poll.wait()
+                raise
+
+        try:
+            with (
+                patch.object(config, "TELEGRAM_YSUPPORT_CHAT", "123"),
+                patch.object(config, "TELEGRAM_BOT_TOKEN", "fixture"),
+                patch('ysupport.bot.telegram_handoff_controller.fetch_telegram_updates', new=hold_poll),
+                patch.object(bot.telegram_handoffs, "_resume_requester_update", new=hold_requester_update),
+                patch.object(bot.telegram_handoffs, "_deliver_telegram_handoff_reply") as deliver,
+            ):
+                self.assertTrue(bot.telegram_handoffs.start())
+                await asyncio.wait_for(entered.wait(), 1)
+                await asyncio.wait_for(poll_entered.wait(), 1)
+                await bot.telegram_handoffs._handle_telegram_handoff_update({"message": {
+                    "message_id": 990, "chat": {"id": 123}, "text": "Ask which day they sent it.",
+                    "reply_to_message": {"message_id": 456},
+                }})
+                closing = asyncio.create_task(bot.close())
+                try:
+                    await asyncio.wait_for(poll_cancelled.wait(), 1)
+                    self.assertFalse(bot.telegram_handoffs.start())
+                finally:
+                    release_poll.set()
+                    await closing
+                deliver.assert_not_awaited()
+                self.assertEqual(bot.telegram_handoffs._delivery_tasks, [])
+                self.assertEqual([reply.message_id for reply in notice.queued_replies], [990])
+        finally:
+            await bot.close()
+            clear_ticket_channel_state(channel_id, delete_persisted=True)
 
     async def test_delivered_reply_is_persisted_before_recovery_closes_notice(
         self,

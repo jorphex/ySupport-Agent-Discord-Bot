@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, patch
 from tests.optimization_e2e import eventually
 from ysupport import config
 from ysupport.bot import state
+from ysupport.integrations.handoff import TelegramSentMessage
 from tests.test_ticket_intake import _FakeDiscordChannel
 from ysupport.execution.codex_support_endpoint import (
     CodexSupportTicketExecutionJsonEndpoint,
@@ -164,14 +165,8 @@ async def scenario(root, mode):
                 new=write_artifacts,
             ),
             patch(
-                'ysupport.bot.client._send_ticket_handoff_notice',
-                new=AsyncMock(
-                    return_value=state.TeamHandoffNotice(
-                        telegram_chat_id="fixture",
-                        telegram_message_id=1,
-                        reason="Needs team review",
-                    )
-                ),
+                'ysupport.bot.telegram_handoff_controller._send_ticket_handoff_notice',
+                return_value=TelegramSentMessage("fixture", 1, "Needs team review"),
             ) as handoff,
             patch(
                 'ysupport.tools.yearn_targets.resolve_yearn_address_target',
@@ -281,6 +276,7 @@ async def scenario(root, mode):
                 assert any(item["type"] == "localImage" for item in inputs)
             elif mode == "handoff":
                 assert len(starts) == 1
+                await eventually(lambda: handoff.await_count == 1)
                 handoff.assert_awaited_once()
                 assert "Actually on katana" in handoff.call_args.kwargs["summary"]
                 assert (
@@ -590,7 +586,9 @@ async def verify_reply_recovery(root, mode):
             ),
             patch('ysupport.bot.client._DiscordProgressReporter.close', new=close_progress),
             patch('ysupport.bot.discord_support_runtime.summarize_handoff_summary', new=summarize),
-            patch('ysupport.bot.discord_support_runtime.send_handoff_notice', new_callable=AsyncMock) as notify,
+            patch('ysupport.bot.discord_support_runtime.send_handoff_notice',
+                  return_value=TelegramSentMessage("fixture", 99)) as notify,
+            patch('ysupport.bot.telegram_handoff_controller.edit_handoff_notice', return_value=True),
             patch(
                 'ysupport.execution.codex_support_attachments._download_attachment_image',
                 new=download,
@@ -612,7 +610,7 @@ async def verify_reply_recovery(root, mode):
                 await eventually(lambda: bool(bot._ticket_steering[channel.id][1].consumed))
             (root / "7982.release").touch()
             await eventually(deleting.is_set)
-            if mode != "delete_only":
+            if mode not in ("delete_only", "edit_handoff_summary"):
                 await bot.on_message(message("latest detail", 3))
             snapshot = json.loads((state._TICKET_STATE_DIR / "7982.json").read_text())
             if deferred_image:
@@ -627,7 +625,23 @@ async def verify_reply_recovery(root, mode):
                 assert len(list(root.glob("7982.*.started"))) == 3 and downloaded_sources == [1, 1]
                 assert [text for text in channel.sent_messages if text.startswith(("Updated:", "Outdated:"))] == ["Updated: latest detail"]
                 return {"deleted_deferred_image_excluded": True, "queued_input_preserved": True}
-            if mode in ("edit_input", "delete_input", "delete_only", "edit_steered_wallet", "edit_keeps_wallet", "edit_handoff_summary"):
+            if revised_handoff:
+                assert any("I’ll ask" in text for text in channel.sent_messages)
+                notify.assert_not_awaited()
+                revised = message("check the corrected transaction", 1)
+                await bot.on_raw_message_edit(SimpleNamespace(
+                    channel_id=channel.id, message_id=1, message=revised,
+                    data={"content": revised.content, "attachments": []},
+                ))
+                assert state.team_handoff_notice_by_channel[channel.id].opening.revised
+                release.set()
+                await eventually(lambda: state.team_handoff_notice_by_channel[channel.id].status == "open")
+                notify.assert_awaited_once()
+                notice = notify.await_args.args[0]
+                assert "Review the current Discord conversation" in notice and "withdraw" not in notice, notice
+                assert len(list(root.glob("7982.*.started"))) == 1
+                return {"discord_first": True, "stale_handoff_summary_suppressed": True}
+            if mode in ("edit_input", "delete_input", "delete_only", "edit_steered_wallet", "edit_keeps_wallet"):
                 if mode.startswith("edit"):
                     msg_id = 2 if mode == "edit_steered_wallet" else 1
                     revised = message("check the corrected transaction", msg_id)
@@ -643,15 +657,12 @@ async def verify_reply_recovery(root, mode):
                     "delete_only": "",
                     "edit_steered_wallet": "withdraw\ncheck the corrected transaction\nlatest detail",
                     "edit_keeps_wallet": "check the corrected transaction\nyes\nlatest detail",
-                    "edit_handoff_summary": "check the corrected transaction\nlatest detail",
                 }[mode]
                 revised_state = json.loads((state._TICKET_STATE_DIR / "7982.json").read_text())
                 assert (revised_state["pending_ticket_input"] or {}).get("text", "") == expected
                 if wallet_confirmation:
                     assert snapshot["last_wallet"] == new_wallet
                     assert revised_state["last_wallet"] == old_wallet
-                if revised_handoff:
-                    (root / "mode").write_text("normal")
                 release.set()
                 await eventually(lambda: channel.id not in state.pending_tasks)
                 visible = [text for text in channel.sent_messages if text.startswith(("Updated:", "Outdated:"))]
@@ -664,8 +675,6 @@ async def verify_reply_recovery(root, mode):
                 elif mode == "edit_keeps_wallet":
                     assert stored["last_wallet"] == new_wallet, stored["last_wallet"]
                     assert stored["investigation_job"]["evidence"]["wallet"] == new_wallet
-                elif revised_handoff:
-                    notify.assert_not_awaited()
                 elif mode != "delete_only":
                     assert downloaded_sources == [1, 2, 2], downloaded_sources
                 starts = [json.loads(path.read_text())["method"] for path in root.glob("7982.*.started")]

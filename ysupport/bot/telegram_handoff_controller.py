@@ -26,6 +26,7 @@ from ysupport.bot.discord_support_runtime import (
 from ysupport import config, stats
 from ysupport.integrations.handoff import (
     answer_telegram_callback_query,
+    apply_unconfirmed_ticket_handoff,
     build_active_ticket_handoff_notice,
     build_closed_handoff_notice,
     build_dismissed_handoff_notice,
@@ -55,14 +56,18 @@ from ysupport.bot.state import (
     last_bot_reply_ts_by_channel,
     load_telegram_update_offset,
     mark_team_handoff_notice_delivered,
-    mark_team_handoff_notice_pending_delivery,
     pending_messages,
     pending_tasks,
+    pending_ticket_sources,
     pending_attachments_by_channel,
     persist_telegram_update_offset,
     persist_ticket_state,
     replace_ticket_history,
     reopenable_handoff_by_channel,
+    remember_team_handoff_notice,
+    remember_team_handoff_followup,
+    OpeningTeamHandoff,
+    QueuedTelegramReply,
     reset_ticket_codex_session,
     stop_ticket_channel,
     stop_reasons_by_channel,
@@ -85,6 +90,7 @@ from ysupport.execution.contracts import (
 
 _HANDOFF_IMAGE_LIMIT = 4
 _FOLLOWUP_ACK = "Thanks. I’ll pass that on to the team."
+_COURTESY_ONLY = {"thank you", "thanks", "okay", "ok", "got it", "ok thanks", "okay thanks"}
 _TEAM_HANDOFF_INSTRUCTIONS = (
     "The current input is a contributor's reply to the bot in the private Telegram support group. "
     "Select handoff_reply_action and write answer for that recipient. "
@@ -132,6 +138,7 @@ class TelegramHandoffController:
         self.public = PublicHandoffs(bot)
         self.task: asyncio.Task[None] | None = None
         self._delivery_tasks: list[asyncio.Task[None]] = []
+        self._closing = False
         self._delivery_wakeups: list[asyncio.Event] = []
         self._delivery_channels: set[int] = set()
         self._opening_handoffs: dict[int, asyncio.Task[None]] = {}
@@ -165,17 +172,66 @@ class TelegramHandoffController:
                                      if (attachment.get("source_message_id") or 0) > message_id],
         }
 
+    @staticmethod
+    def _should_relay_requester_update(notice, message_id, text, attachments):
+        return bool(attachments or text and (
+            notice.question_id is not None and message_id is not None and message_id > notice.question_id
+            or " ".join(text.casefold().replace(",", " ").strip(" .!").split()) not in _COURTESY_ONLY
+        ))
+
+    def _record_requester_input(self, channel_id, notice, message):
+        _record_waiting_for_team_followup(
+            channel_id, message, relay_requester_update=self._should_relay_requester_update(
+                notice, message.id, _message_text_for_turn(message), getattr(message, "attachments", None),
+            ),
+        )
+
+    def adopt_queued_ticket_inputs(self, channel_id: int) -> bool:
+        notice = team_handoff_notice_by_channel.get(channel_id)
+        sources = pending_ticket_sources.get(channel_id)
+        if notice is None or not sources or not self._can_deliver_handoff(channel_id, notice):
+            return False
+        # Keep the source queue durable until all entries have been added to the handoff.
+        for source in sources:
+            if source.carried_attachment:
+                remember_team_handoff_followup(channel_id, source.attachments)
+                continue
+            remember_team_handoff_followup(
+                channel_id, source.attachments, message_id=source.message_id,
+                history_item={"role": "user", "content": source.content or "(attachment only)"},
+                relay_requester_update=self._should_relay_requester_update(
+                    notice, source.message_id, source.content, source.attachments,
+                ),
+            )
+        text = pending_messages.pop(channel_id, None)
+        attachments = pending_attachments_by_channel.pop(channel_id, None)
+        pending_ticket_sources.pop(channel_id, None)
+        if not persist_ticket_state(channel_id):
+            pending_ticket_sources[channel_id] = sources
+            if text is not None:
+                pending_messages[channel_id] = text
+            if attachments is not None:
+                pending_attachments_by_channel[channel_id] = attachments
+            raise RuntimeError("Could not save queued requester updates.")
+        if notice.requester_update_ids:
+            self._wake_delivery_worker()
+        return True
+
     def record_ticket_followup(self, message: discord.Message) -> bool:
         channel_id = message.channel.id
-        _record_waiting_for_team_followup(channel_id, message)
         notice = team_handoff_notice_by_channel.get(channel_id)
-        if notice is not None and notice.status == "awaiting_user":
-            self._telegram_recovery_attempts.discard(self._recovery_key(channel_id, notice))
-            self._wake_delivery_worker()
-        return notice is not None and notice.question_id is not None
+        if notice is None:
+            _record_waiting_for_team_followup(channel_id, message)
+            return False
+        if self._can_deliver_handoff(channel_id, notice) and notice.status not in {"delivered_pending_close", "dismissed_pending_edit"}:
+            self._record_requester_input(channel_id, notice, message)
+            if notice.requester_update_ids:
+                self._telegram_recovery_attempts.discard(self._recovery_key(channel_id, notice))
+                self._wake_delivery_worker()
+        return True
 
     def start(self) -> bool:
-        if not config.TELEGRAM_BOT_TOKEN or not config.TELEGRAM_YSUPPORT_CHAT:
+        if self._closing or not config.TELEGRAM_BOT_TOKEN or not config.TELEGRAM_YSUPPORT_CHAT:
             return False
         self._telegram_recovery_attempts = {key for key in self._telegram_recovery_attempts if key[2] != "awaiting_user"}
         self.public.hydrate()
@@ -185,6 +241,7 @@ class TelegramHandoffController:
         return True
 
     async def close(self) -> None:
+        self._closing = True
         if self.task is not None:
             task = self.task
             self.task = None
@@ -200,6 +257,8 @@ class TelegramHandoffController:
         await asyncio.gather(*tasks, return_exceptions=True)
 
     def _wake_delivery_worker(self) -> None:
+        if self._closing:
+            return
         for index in range(config.TICKET_EXECUTION_MAX_CONCURRENT_TURNS):
             if index == len(self._delivery_tasks):
                 self._delivery_wakeups.append(asyncio.Event())
@@ -254,11 +313,26 @@ class TelegramHandoffController:
                 continue
             if team_handoff_notice_by_channel.get(channel_id) is not notice:
                 continue
+            if channel_id in self._delivery_channels:
+                continue
+            if phase in {"open", "awaiting_user"} and notice.queued_replies:
+                reply, *remaining = notice.queued_replies
+                notice = self._save_transition(
+                    channel_id, notice, status="pending_delivery", telegram_reply_id=reply.message_id,
+                    pending_reply_text=reply.text, pending_reply_reference=reply.reference,
+                    pending_reply_source_id=reply.source_id, queued_replies=remaining,
+                )
+                phase = notice.status
             recovery_key = self._recovery_key(channel_id, notice)
-            if recovery_key in self._telegram_recovery_attempts or channel_id in self._delivery_channels:
+            if recovery_key in self._telegram_recovery_attempts:
                 continue
             self._delivery_channels.add(channel_id)
             try:
+                if phase not in {"delivered_pending_close", "dismissed_pending_edit", "review"}:
+                    self.adopt_queued_ticket_inputs(channel_id)
+                if phase in {"opening", "opening_uncertain"}:
+                    await self._publish_initial_ticket_handoff(channel_id, notice)
+                    continue
                 if phase == "activating":
                     await self._activate_ticket_notice(channel_id, notice)
                     continue
@@ -270,8 +344,8 @@ class TelegramHandoffController:
                     # The Telegram send may have succeeded before its response was lost.
                     self._continue_ticket_handoff(channel_id, notice)
                     continue
-                if phase == "awaiting_user":
-                    await self._run_handoff_delivery(channel_id, self._resume_requested_info(channel_id, notice))
+                if phase == "awaiting_user" or phase == "open" and notice.requester_update_ids:
+                    await self._run_handoff_delivery(channel_id, self._resume_requester_update(channel_id, notice))
                     continue
                 if phase == "dismissed_pending_edit":
                     edited = await edit_handoff_notice(
@@ -282,7 +356,7 @@ class TelegramHandoffController:
                         reopen_ticket_id=channel_id,
                     )
                     if edited and team_handoff_notice_by_channel.get(channel_id) is notice:
-                        clear_team_handoff_notice(channel_id, reopenable=True)
+                        await self._settle_closed_notice(channel_id, notice)
                     continue
                 if phase in {"pending_delivery", "posting"} and notice.pending_reply_text:
                     self._telegram_recovery_attempts.add(recovery_key)
@@ -326,9 +400,13 @@ class TelegramHandoffController:
             finally:
                 self._delivery_channels.discard(channel_id)
                 current = team_handoff_notice_by_channel.get(channel_id)
-                if current is not None and current.status != phase and current.status in {
-                    "activating", "awaiting_user", "dismissed_pending_edit",
-                }:
+                if current is not None and (
+                    current.status != phase and current.status in {"activating", "awaiting_user", "dismissed_pending_edit"}
+                    or current.status in {"open", "awaiting_user"} and current.queued_replies
+                    or current is not notice and (
+                        current.status == "opening" or current.status == "open" and current.requester_update_ids
+                    )
+                ):
                     self._wake_delivery_worker()
         active_recovery_keys = {
             self._recovery_key(channel_id, notice)
@@ -336,6 +414,87 @@ class TelegramHandoffController:
             if notice.status in {"pending_delivery", "posting", "review", "awaiting_user"}
         }
         self._telegram_recovery_attempts.intersection_update(active_recovery_keys)
+
+    def queue_initial_ticket_handoff(
+        self, channel_id: int, reason: str, opening: OpeningTeamHandoff,
+    ) -> None:
+        remember_team_handoff_notice(channel_id, TeamHandoffNotice(
+            telegram_chat_id=config.TELEGRAM_YSUPPORT_CHAT, telegram_message_id=0,
+            reason=reason, status="opening", opening=opening,
+        ))
+        self._wake_delivery_worker()
+
+    def revise_opening_handoff(self, channel_id: int, message_ids: set[int]) -> None:
+        notice = team_handoff_notice_by_channel.get(channel_id)
+        opening = notice.opening if notice is not None and notice.status == "opening" else None
+        if opening is None or opening.revised or message_ids.isdisjoint(opening.source_ids):
+            return
+        self._save_transition(channel_id, notice, opening=replace(opening, revised=True))
+        self._wake_delivery_worker()
+
+    async def _publish_initial_ticket_handoff(self, channel_id, notice):
+        channel = self.bot.get_channel(channel_id)
+        opening = notice.opening
+        if channel is None or opening is None:
+            return
+
+        def before_send():
+            nonlocal notice
+            if not self._can_deliver_handoff(channel_id, notice):
+                return False
+            notice = self._save_transition(channel_id, notice, status="opening_uncertain")
+            return True
+
+        if notice.status == "opening":
+            reason = "Review the current Discord conversation and follow up." if opening.revised else notice.reason
+            summary = "The requester changed an earlier message during handoff." if opening.revised else opening.summary
+            sent = await _send_ticket_handoff_notice(
+                reason=reason, summary=summary, channel_id=channel_id,
+                guild_id=getattr(getattr(channel, "guild", None), "id", None),
+                channel_name=getattr(channel, "name", None),
+                investigation_job=get_or_create_ticket_investigation_job(channel_id),
+                support_reply=None if opening.revised else opening.support_reply,
+                verified_evidence=None if opening.revised else opening.verified_evidence,
+                prepare_reply=True, before_send=before_send, summarize_context=not opening.revised,
+            )
+            if sent is not None:
+                if self._can_deliver_handoff(channel_id, notice):
+                    # Activation persists the confirmed Telegram ID before enabling replies.
+                    team_handoff_notice_by_channel[channel_id] = replace(
+                        notice, status="activating", telegram_chat_id=sent.chat_id, reason=reason,
+                        telegram_message_id=sent.message_id, message_text=sent.message_text, opening=None,
+                    )
+                    persist_ticket_state(channel_id)
+                else:
+                    await edit_handoff_notice(
+                        chat_id=sent.chat_id, message_id=sent.message_id,
+                        message_text=build_dismissed_handoff_notice(sent.message_text), missing_ok=True,
+                    )
+                return
+        if not self._can_deliver_handoff(channel_id, notice):
+            return
+        edited = False
+        if opening.discord_reply_id is not None:
+            with suppress(discord.NotFound, discord.Forbidden):
+                reply = await channel.fetch_message(opening.discord_reply_id)
+                if not self._can_deliver_handoff(channel_id, notice):
+                    return
+                text = apply_unconfirmed_ticket_handoff(reply.content)
+                if text is not None and len(text) <= config.MAX_DISCORD_MESSAGE_LENGTH:
+                    await reply.edit(content=text)
+                    edited = True
+                elif "I couldn’t confirm the team notification." in reply.content:
+                    edited = True
+        if not edited and self._can_deliver_handoff(channel_id, notice):
+            await send_long_message(
+                channel, "I couldn’t confirm the team notification. Please continue in this ticket.",
+                nonce=f"ho:{opening.discord_reply_id}" if opening.discord_reply_id else None,
+            )
+        if self._can_deliver_handoff(channel_id, notice):
+            job = get_or_create_ticket_investigation_job(channel_id)
+            job.mark_waiting_for_user()
+            if not clear_team_handoff_notice(channel_id):
+                job.mark_escalated_to_human()
 
     async def _show_ticket_delivery_failure(self, channel_id, notice):
         review = notice.status == "review"
@@ -444,14 +603,21 @@ class TelegramHandoffController:
                                   answer_id=None)
 
     async def _find_ticket_answer(self, channel, notice, owner_id):
-        if notice.answer_id is not None:
+        sources = [notice.answer_id] if notice.answer_id is not None else []
+        sources.extend(ident for ident in notice.requester_update_ids if ident != notice.answer_id)
+        for ident in sources:
             with suppress(discord.NotFound):
-                message = await channel.fetch_message(notice.answer_id)
-                if message.author.id == owner_id and _message_text_for_turn(message):
+                message = await channel.fetch_message(ident)
+                if message.author.id == owner_id and self._should_relay_requester_update(
+                    notice, message.id, _message_text_for_turn(message), getattr(message, "attachments", None)
+                ):
                     return message
-        async for message in channel.history(after=discord.Object(id=notice.question_id), limit=None, oldest_first=True):
-            if message.author.id == owner_id and _message_text_for_turn(message):
-                return message
+        if notice.question_id is not None:
+            async for message in channel.history(after=discord.Object(id=notice.question_id), limit=None, oldest_first=True):
+                if message.author.id == owner_id and self._should_relay_requester_update(
+                    notice, message.id, _message_text_for_turn(message), getattr(message, "attachments", None)
+                ):
+                    return message
         return None
 
     @staticmethod
@@ -469,15 +635,16 @@ class TelegramHandoffController:
                 and getattr(getattr(message, "reference", None), "message_id", None) == answer.id):
                 acknowledged = True
             elif message.author.id == answer.author.id:
-                _record_waiting_for_team_followup(channel.id, message)
+                self._record_requester_input(channel.id, notice, message)
         if not acknowledged and self._can_deliver_handoff(channel.id, notice):
             await send_long_message(channel, _FOLLOWUP_ACK, reference=reference, nonce=f"ha:{answer.id}")
 
-    async def _resume_requested_info(self, channel_id, notice):
+    async def _resume_requester_update(self, channel_id, notice):
         channel = self.bot.get_channel(channel_id)
         owner_id = ticket_owner_user_id_by_channel.get(channel_id)
-        if channel is None or owner_id is None or notice.question_id is None:
+        if channel is None or owner_id is None:
             return
+        queued_through = notice.requester_update_ids[-1] if notice.requester_update_ids else 0
         recovery_key = self._recovery_key(channel_id, notice)
         self._telegram_recovery_attempts.add(recovery_key)
         try:
@@ -487,6 +654,12 @@ class TelegramHandoffController:
             if answer is None:
                 if notice.answer_id is not None:
                     notice = self._forget_unavailable_answer(channel_id, notice)
+                if queued_through:
+                    notice = self._save_transition(channel_id, notice, requester_update_ids=[
+                        ident for ident in notice.requester_update_ids if ident > queued_through
+                    ])
+                if notice.question_id is None:
+                    return
                 if self._is_requester_input(channel_id, notice.question_id):
                     self._save_transition(channel_id, notice, status="activating", question_id=None)
                     return
@@ -501,8 +674,8 @@ class TelegramHandoffController:
             if notice.answer_id != answer.id:
                 if notice.answer_id is not None:
                     notice = self._forget_unavailable_answer(channel_id, notice)
-                _record_waiting_for_team_followup(channel_id, answer)
-                notice = self._save_transition(channel_id, notice, status="awaiting_user", answer_id=answer.id)
+                self._record_requester_input(channel_id, notice, answer)
+                notice = self._save_transition(channel_id, notice, answer_id=answer.id)
             await self._forward_ticket_answer(channel, notice, answer)
         except TelegramMessageNotFound:
             self._forget_missing_notice(channel_id, notice)
@@ -529,7 +702,8 @@ class TelegramHandoffController:
                 ident: index - (index > offset) for ident, index in offsets.items() if ident != answer_id
             })
         return self._save_transition(
-            channel_id, notice, status="awaiting_user", answer_id=None,
+            channel_id, notice, answer_id=None,
+            requester_update_ids=[ident for ident in notice.requester_update_ids if ident != answer_id],
             discord_input_ids=[ident for ident in notice.discord_input_ids if ident != answer_id],
             followup_attachments=[item for item in notice.followup_attachments
                                   if item.get("source_message_id") != answer_id],
@@ -538,12 +712,17 @@ class TelegramHandoffController:
     def _activate_after_answer(self, channel_id, notice, *, telegram_message_id=None):
         answer_id = notice.answer_id
         remaining = self._inputs_after(notice, answer_id)
-        more_answers = any(self._is_requester_input(channel_id, ident) for ident in remaining["discord_input_ids"])
+        queued = [ident for ident in notice.requester_update_ids if ident > answer_id]
+        question_id = notice.question_id
+        if question_id is not None and answer_id > question_id:
+            question_id = answer_id if queued else None
         unconfirmed = notice.unconfirmed_answer_ids
         if telegram_message_id is None:
             unconfirmed = [*unconfirmed, answer_id]
-        self._save_transition(channel_id, notice, status="activating",
-                              question_id=answer_id if more_answers else None,
+        status = "open" if telegram_message_id is not None and notice.question_id is None else "activating"
+        self._save_transition(channel_id, notice, status=status,
+                              question_id=question_id, requester_update_ids=queued,
+                              relayed_requester_id=max(notice.relayed_requester_id, answer_id),
                               followup_telegram_ids=self._followup_ids(notice, telegram_message_id),
                               unconfirmed_answer_ids=unconfirmed,
                               answer_id=answer_id if telegram_message_id is None else None,
@@ -562,7 +741,7 @@ class TelegramHandoffController:
         if not self._can_deliver_handoff(channel_id, notice):
             return
         content = _message_text_for_turn(latest)
-        if not content:
+        if not self._should_relay_requester_update(notice, latest.id, content, getattr(latest, "attachments", None)):
             self._forget_unavailable_answer(channel_id, notice)
             self._telegram_recovery_attempts.discard(self._recovery_key(channel_id, notice))
             self._wake_delivery_worker()
@@ -570,7 +749,7 @@ class TelegramHandoffController:
         notice.followup_attachments = [
             item for item in notice.followup_attachments if item.get("source_message_id") != answer.id
         ]
-        _record_waiting_for_team_followup(channel_id, latest)
+        self._record_requester_input(channel_id, notice, latest)
         if contains_transaction_sized_hex_payload(content):
             content = "See the requester's reply in Discord."
         last_bot_reply_ts_by_channel[channel_id] = datetime.now(timezone.utc)
@@ -586,25 +765,35 @@ class TelegramHandoffController:
         # A restarted or uncertain send can be reconciled by editing the anchor in place.
         self._activate_after_answer(channel_id, notice, telegram_message_id=sent.message_id if sent is not None else None)
 
+    @staticmethod
+    def _linked_discord_source(channel, message):
+        guild_id = getattr(getattr(channel, "guild", None), "id", None)
+        if guild_id is None:
+            return None
+        prefix = f"https://discord.com/channels/{guild_id}/{channel.id}/"
+        for item in message.get("entities") or []:
+            if not isinstance(item, dict) or item.get("type") != "text_link":
+                continue
+            url = item.get("url")
+            if isinstance(url, str) and url.startswith(prefix):
+                ident = url[len(prefix):]
+                if ident.isascii() and ident.isdecimal() and len(ident) <= 20:
+                    return int(ident)
+        return None
+
     def _recover_answer_notice(self, chat_id, message):
         sender = message.get("from")
         bot_id = config.TELEGRAM_BOT_TOKEN.partition(":")[0]
         if not isinstance(sender, dict) or str(sender.get("id")) != bot_id:
             return None, None
-        links = {item.get("url") for item in message.get("entities") or []
-                 if isinstance(item, dict) and item.get("type") == "text_link" and isinstance(item.get("url"), str)}
-        if not links:
-            return None, None
         for channel_id, notice in team_handoff_notice_by_channel.items():
             if notice.telegram_chat_id != chat_id:
                 continue
-            channel = self.bot.get_channel(channel_id)
-            if channel is None:
-                continue
-            answer_ids = notice.unconfirmed_answer_ids
-            if notice.status == "forwarding_answer":
-                answer_ids = [*answer_ids, notice.answer_id]
-            if any(self._ticket_answer_url(channel, answer_id) in links for answer_id in answer_ids):
+            source_id = self._linked_discord_source(self.bot.get_channel(channel_id), message)
+            if source_id is not None and (
+                source_id in notice.unconfirmed_answer_ids
+                or notice.status == "forwarding_answer" and source_id == notice.answer_id
+            ):
                 return channel_id, notice
         return None, None
 
@@ -649,36 +838,23 @@ class TelegramHandoffController:
             matched_channel_id, matched_notice = self._recover_answer_notice(chat_id, reply_to_message)
         if matched_channel_id is None or matched_notice is None:
             return
-        if matched_notice.status == "forwarding_answer":
-            if self._can_deliver_handoff(matched_channel_id, matched_notice):
-                self._wake_delivery_worker()
-                raise TicketHandoffRegistrationPending()
-            return
         if not self._can_deliver_handoff(matched_channel_id, matched_notice) or not isinstance(telegram_message_id, int):
             return
-        if matched_notice.telegram_reply_id is not None and telegram_message_id <= matched_notice.telegram_reply_id:
+        if matched_notice.status == "review":
             return
-        if matched_notice.status in {"pending_delivery", "posting", "posting_team_reply"}:
-            await send_telegram_message(
-                chat_id=chat_id, reply_to_message_id=telegram_message_id,
-                message_text="I’m handling another reply. Please send yours again once the handoff is ready.",
-            )
+        last_id = matched_notice.queued_replies[-1].message_id if matched_notice.queued_replies else matched_notice.telegram_reply_id
+        if last_id is not None and telegram_message_id <= last_id:
             return
-        if matched_notice.status not in {"open", "activating", "awaiting_user"}:
-            return
-        if matched_notice.status == "awaiting_user" and matched_channel_id in self._delivery_channels:
-            raise TicketHandoffRegistrationPending()
 
-        reference = reply_to_message.get("text") if reply_to_message_id != matched_notice.telegram_message_id else None
-        if not mark_team_handoff_notice_pending_delivery(
-            matched_channel_id,
-            reply_text=text,
-            telegram_reply_id=telegram_message_id,
-            reply_reference=reference[:900] if isinstance(reference, str) else None,
-        ):
-            raise RuntimeError(
-                "Could not persist the accepted Telegram handoff reply."
-            )
+        is_followup = reply_to_message_id != matched_notice.telegram_message_id
+        reference = reply_to_message.get("text") if is_followup else None
+        source_id = self._linked_discord_source(self.bot.get_channel(matched_channel_id), reply_to_message) if is_followup else None
+        matched_notice.queued_replies.append(QueuedTelegramReply(
+            telegram_message_id, text, reference[:900] if isinstance(reference, str) else None, source_id,
+        ))
+        if not persist_ticket_state(matched_channel_id):
+            matched_notice.queued_replies.pop()
+            raise RuntimeError("Could not persist the accepted Telegram handoff reply.")
         self._wake_delivery_worker()
 
     async def _handle_telegram_handoff_reopen(self, callback: dict[str, Any]) -> None:
@@ -760,6 +936,10 @@ class TelegramHandoffController:
             reason=matched_notice.reason,
             message_text=matched_notice.message_text,
             status="dismissed_pending_edit",
+            telegram_reply_id=matched_notice.telegram_reply_id,
+            followup_telegram_ids=matched_notice.followup_telegram_ids,
+            unconfirmed_answer_ids=matched_notice.unconfirmed_answer_ids,
+            queued_replies=matched_notice.queued_replies,
         )
         stopped_durably = stop_ticket_channel(matched_channel_id, reason="staff_takeover", preserve_history=True)
         if not stopped_durably:
@@ -814,6 +994,8 @@ class TelegramHandoffController:
         bounded = len(messages) == PRIVATE_TICKET_CONTEXT_LIMIT
         after_id = messages[0].id if messages else 0
         recorded_ids = self._recorded_input_ids(notice) if notice is not None else set()
+        if notice is not None and type(notice.pending_reply_source_id) is int:
+            recorded_ids.add(notice.pending_reply_source_id)
         if bounded:
             # An absent ID inside the window may be a gateway update ahead of
             # history. Only supplement inputs that actually predate the window.
@@ -1029,13 +1211,19 @@ class TelegramHandoffController:
                 stop_reason = stop_reasons_by_channel.get(channel_id)
                 # A previous rollout can contain messages since edited or deleted in Discord.
                 reset_ticket_codex_session(channel_id)
+                turn_instruction = instruction_text
+                if notice.pending_reply_source_id is not None and notice.pending_reply_source_id not in recent_history:
+                    turn_instruction += (
+                        "\nThe Discord source linked by the Telegram reply is unavailable. "
+                        "Use the remaining ticket evidence and say the source is missing if it matters."
+                    )
                 turn_result = await _run_internal_instruction_turn(
                     executor=self.bot.investigation_executor,
                     channel=channel,
                     channel_id=channel_id,
                     run_context=run_context,
                     prompt_text=team_reply_text,
-                    instruction_text=instruction_text,
+                    instruction_text=turn_instruction,
                     workflow_suffix="team handoff reply",
                     attachments=images,
                     current_history_override=list(recent_history.values()),
@@ -1157,7 +1345,7 @@ class TelegramHandoffController:
     def _continue_ticket_handoff(self, channel_id, notice, *, telegram_message_id=None):
         remaining = self._inputs_after(notice, notice.delivery_after_id) if notice.delivery_action == "update_user" else {}
         self._save_transition(channel_id, notice, status="awaiting_user" if notice.question_id else "activating",
-                              pending_reply_text=None, pending_reply_reference=None,
+                              pending_reply_text=None, pending_reply_reference=None, pending_reply_source_id=None,
                               delivery_action=None, delivery_digest=None,
                               delivery_after_id=None, delivery_source_id=None,
                               followup_telegram_ids=self._followup_ids(notice, telegram_message_id),
@@ -1180,9 +1368,9 @@ class TelegramHandoffController:
                 return self._leave_update_for_review(channel_id, notice, "Discord question could not be identified")
             job.mark_escalated_to_human()
             self._save_transition(channel_id, notice, status="awaiting_user", question_id=message_id,
-                                  pending_reply_text=None, pending_reply_reference=None,
-                              delivery_action=None, delivery_digest=None,
-                                  delivery_after_id=None, delivery_source_id=None, answer_id=None,
+                                  pending_reply_text=None, pending_reply_reference=None, pending_reply_source_id=None,
+                                  delivery_action=None, delivery_digest=None, delivery_after_id=None,
+                                  delivery_source_id=None, answer_id=None,
                                   **self._inputs_after(notice, message_id))
             stats.settle_handoff_outcome(nonce)
             return True
@@ -1222,4 +1410,17 @@ class TelegramHandoffController:
             return False
         if not self._can_deliver_handoff(channel_id, notice):
             return False
-        return clear_team_handoff_notice(channel_id, reopenable=True)
+        return await self._settle_closed_notice(channel_id, notice)
+
+    async def _settle_closed_notice(self, channel_id, notice):
+        while notice.queued_replies and team_handoff_notice_by_channel.get(channel_id) is notice:
+            # The root already shows the terminal state. Send each direct notice once.
+            reply, *remaining = notice.queued_replies
+            notice = self._save_transition(channel_id, notice, queued_replies=remaining)
+            await send_telegram_message(
+                chat_id=notice.telegram_chat_id, reply_to_message_id=reply.message_id,
+                message_text="This handoff is closed. Use Reopen on the notice to start another round.",
+            )
+        if team_handoff_notice_by_channel.get(channel_id) is notice:
+            return clear_team_handoff_notice(channel_id, reopenable=True)
+        return False

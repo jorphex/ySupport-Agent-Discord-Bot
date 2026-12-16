@@ -33,10 +33,15 @@ look in the ticket and answer in Telegram. “Ask them what email address they
 used” sends a Discord question when the address is missing. To have the
 requester confirm an address already in the ticket, ask for confirmation.
 
-Progress updates keep the handoff open. When a requester answers a team question,
-ySupport acknowledges them in Discord, then posts a new Telegram reply with
-the update, next action, and a source link. Contributors can reply to either
-Telegram notice. If Telegram cannot confirm the send, ySupport adds the source
+The first Discord reply shares the findings and says ySupport will ask the
+team. A worker sends the Telegram notice afterward. If delivery cannot be
+confirmed, ySupport reports that in Discord.
+
+Progress keeps the handoff open. When a requester answers a team question or
+adds new information, ySupport acknowledges it in Discord and sends a new
+Telegram reply with the next action, excerpt, and source link. A courtesy-only
+message can stay quiet. Contributors can reply to the original notice or later
+notices. If Telegram cannot confirm a follow-up send, ySupport adds its source
 link to the original notice.
 
 A final update closes the Telegram handoff and keeps the Discord conversation.
@@ -49,8 +54,9 @@ execution slot. For one bot reply, staff can use `y:`. It reads the message
 staff reply to and up to four recent user images from ticket history. Staff
 images carry a separate label.
 
-The bot saves an accepted reply before acknowledging it. Independent workers
-keep polling and dismissal available. Notice edits and deletion stay ordered
+The bot saves contributor replies and processes them in order with the current
+ticket context. If the handoff closes first, the bot tells queued contributors
+it has closed. Independent workers keep polling and dismissal available. Notice edits and deletion stay ordered
 after canceled HTTP calls. Each notice names the channel, summarizes the bot's
 answer, and gives the remaining team action.
 

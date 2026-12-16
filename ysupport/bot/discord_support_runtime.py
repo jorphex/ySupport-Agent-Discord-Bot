@@ -37,7 +37,6 @@ from ysupport.bot.state import (
     deferred_ticket_reply_input_ids,
     persist_ticket_state,
     remember_team_handoff_followup,
-    remember_team_handoff_notice,
     TeamHandoffNotice,
     team_handoff_notice_by_channel,
     TicketInvestigationJob,
@@ -320,6 +319,8 @@ def _discard_pending_ticket_payload(channel_id: int) -> None:
 def _record_waiting_for_team_followup(
     channel_id: int,
     message: discord.Message,
+    *,
+    relay_requester_update: bool = False,
 ) -> None:
     content = _message_text_for_turn(message)
     if not content:
@@ -329,6 +330,7 @@ def _record_waiting_for_team_followup(
         remember_team_handoff_followup(
             channel_id, _attachment_payloads_from_message(message),
             message_id=getattr(message, "id", None), history_item=history_item,
+            relay_requester_update=relay_requester_update,
         )
     else:
         conversation_threads.setdefault(channel_id, []).append(history_item)
@@ -447,6 +449,7 @@ async def _notify_handoff(
     known_facts: list[str] | None = None,
     verified_evidence: list[str] | None = None,
     before_send: Callable[[], bool] | None = None,
+    summarize_context: bool = True,
 ) -> TelegramSentMessage | None:
     can_reply = source == "ticket" if reply_enabled is None else reply_enabled
     summarized_text = await summarize_handoff_summary(
@@ -455,7 +458,7 @@ async def _notify_handoff(
         support_reply=support_reply,
         recent_user_messages=recent_user_messages,
         known_facts=known_facts,
-    )
+    ) if summarize_context else None
     notice_text = build_handoff_notice(
         reason=reason,
         summary=summarized_text or strip_handoff_placeholder(support_reply) or summary,
@@ -485,25 +488,6 @@ async def _notify_handoff(
     return None
 
 
-def _remember_sent_handoff_notice(
-    *,
-    channel_id: int,
-    reason: str,
-    notice: TelegramSentMessage | None,
-) -> None:
-    if notice is None:
-        return
-    remember_team_handoff_notice(
-        channel_id,
-        TeamHandoffNotice(
-            telegram_chat_id=notice.chat_id,
-            telegram_message_id=notice.message_id,
-            reason=reason,
-            message_text=notice.message_text,
-        ),
-    )
-
-
 async def _send_ticket_handoff_notice(
     *,
     reason: str,
@@ -516,6 +500,7 @@ async def _send_ticket_handoff_notice(
     verified_evidence: list[str] | None = None,
     before_send: Callable[[], bool] | None = None,
     prepare_reply: bool = False,
+    summarize_context: bool = True,
 ) -> TelegramSentMessage | None:
     recent_user_messages = _recent_user_messages_for_handoff(channel_id, summary)
     known_facts = _handoff_known_facts(investigation_job)
@@ -532,6 +517,7 @@ async def _send_ticket_handoff_notice(
         verified_evidence=verified_evidence,
         before_send=before_send,
         prepare_reply=prepare_reply,
+        summarize_context=summarize_context,
     )
 
 

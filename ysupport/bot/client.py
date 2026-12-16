@@ -44,13 +44,11 @@ from ysupport.bot.discord_support_runtime import (
     _public_workflow_name,
     _queue_ticket_source,
     _refresh_discord_attachment_urls,
-    _remember_sent_handoff_notice,
     _restore_active_ticket_payload,
     _retire_uncommitted_ticket_payload,
     _run_internal_instruction_turn,
     _should_ack_waiting_for_team,
     _should_stop_for_boundary_output,
-    _send_ticket_handoff_notice,
     _set_pending_ticket_sources,
     _ticket_debounce_seconds,
     _ticket_input_source,
@@ -70,6 +68,7 @@ from ysupport.bot.state import (
     uncommitted_ticket_payloads,
     BotRunContext,
     PendingBusinessRedirect,
+    OpeningTeamHandoff,
     PublicConversation,
     TicketInvestigationJob,
     TicketInputSource,
@@ -956,6 +955,9 @@ class TicketBot(discord.Client):
         if not queued_text:
             deferred_ticket_reply_input_ids.pop(channel_id, None)
             return
+        if is_ticket_waiting_for_team(channel_id) and self.telegram_handoffs.adopt_queued_ticket_inputs(channel_id):
+            deferred_ticket_reply_input_ids.pop(channel_id, None)
+            return
         if channel_id in stopped_channels:
             _discard_pending_ticket_payload(channel_id)
             return
@@ -1442,8 +1444,8 @@ class TicketBot(discord.Client):
             return
 
         if action == "process" and is_ticket_waiting_for_team(channel_id):
-            requesting_info = self.telegram_handoffs.record_ticket_followup(message)
-            if not requesting_info and _should_ack_waiting_for_team(channel_id):
+            managed = self.telegram_handoffs.record_ticket_followup(message)
+            if not managed and _should_ack_waiting_for_team(channel_id):
                 try:
                     await message.channel.send(
                         _waiting_for_team_reply(),
@@ -1559,12 +1561,6 @@ class TicketBot(discord.Client):
                     persist_ticket_state(channel_id)
                 return True
 
-            def begin_handoff_delivery() -> bool:
-                if draft.revised or self._ticket_drafts.get(channel_id) is not draft:
-                    return False
-                self._ticket_drafts.pop(channel_id, None)
-                return True
-
             prepared_job = deepcopy(investigation_job)
             initial_intake = deepcopy(draft.previous_intake)
             merge_explicit_evidence(prepared_job, aggregated_text)
@@ -1572,7 +1568,6 @@ class TicketBot(discord.Client):
             channel = self.get_channel(channel_id)
             if not isinstance(channel, discord.TextChannel):
                 return
-            guild_id = getattr(getattr(channel, "guild", None), "id", None)
 
             current_history, input_list = await self._build_ticket_turn_input(
                 channel=channel,
@@ -1597,7 +1592,7 @@ class TicketBot(discord.Client):
                 stop_reason = None
                 proposed_job: TicketInvestigationJob | None = None
                 proposed_history: List[TResponseInputItem] | None = None
-                handoff_state_committed = False
+                handoff_reason = None
 
                 boundary_output = await _outer_support_boundary_result(
                     aggregated_text, project_context=run_context.project_context,
@@ -1708,57 +1703,11 @@ class TicketBot(discord.Client):
                         proposed_history = flow_outcome.conversation_history
 
                         raw_final_reply = flow_outcome.raw_final_reply
-                        if flow_outcome.requires_human_handoff and self._defer_ticket_reply_for_followups(
-                            channel_id, [*current_history, {"role": "user", "content": aggregated_text}],
-                            attachments, first_input_id=first_input_id,
-                        ):
-                            self._ticket_drafts.pop(channel_id, None)
-                            return
                         if flow_outcome.requires_human_handoff:
-                            handoff_reason = (
-                                flow_outcome.handoff_reason
-                                or "manual follow-up needed"
-                            )
-                            notice = await _send_ticket_handoff_notice(
-                                reason=handoff_reason,
-                                summary=aggregated_text,
-                                channel_id=channel_id,
-                                guild_id=guild_id,
-                                investigation_job=proposed_job,
-                                channel_name=getattr(channel, "name", None),
-                                support_reply=raw_final_reply,
-                                verified_evidence=flow_outcome.verified_evidence,
-                                before_send=begin_handoff_delivery,
-                            )
-                            if retry_revised_draft():
-                                return
-                            handoff_sent = notice is not None
-                            if handoff_sent:
-                                proposed_job.mark_escalated_to_human()
-                                investigation_job.apply_snapshot(proposed_job)
-                                replace_ticket_history(channel_id, proposed_history)
-                                _retire_uncommitted_ticket_payload(channel_id)
-                                _remember_sent_handoff_notice(
-                                    channel_id=channel_id,
-                                    reason=handoff_reason,
-                                    notice=notice,
-                                )
-                                handoff_state_committed = True
-                            else:
-                                proposed_job.mark_waiting_for_user()
-                            final_reply = (
-                                build_user_handoff_reply(raw_final_reply)
-                                if handoff_sent
-                                else _handoff_delivery_failure_reply(raw_final_reply)
-                            )
+                            handoff_reason = flow_outcome.handoff_reason or "manual follow-up needed"
+                            final_reply = build_user_handoff_reply(raw_final_reply, pending=True)
                         else:
                             final_reply = strip_handoff_placeholder(raw_final_reply)
-                        if flow_outcome.requires_human_handoff:
-                            logging.info(
-                                "Support turn requested a human handoff for channel %s. "
-                                "Leaving channel active for follow-up.",
-                                channel_id,
-                            )
                     except Exception as e:
                         if retry_revised_draft():
                             return
@@ -1806,7 +1755,7 @@ class TicketBot(discord.Client):
                         persist_ticket_state(channel_id)
                     return
 
-                if proposed_job is not None and not handoff_state_committed and self._defer_ticket_reply_for_followups(
+                if proposed_job is not None and self._defer_ticket_reply_for_followups(
                     channel_id, [*current_history, {"role": "user", "content": aggregated_text}], attachments,
                     first_input_id=first_input_id,
                 ):
@@ -1818,15 +1767,28 @@ class TicketBot(discord.Client):
                 try:
                     reply_view = StopBotView() if not should_stop_processing else None
                     self._ticket_drafts.pop(channel_id, None)
-                    await send_long_message(channel, final_reply, view=reply_view)
+                    sent_reply = await send_long_message(channel, final_reply, view=reply_view)
+                    if handoff_reason and (channel_id in stopped_channels or self.get_channel(channel_id) is not channel):
+                        return
                     deferred_ticket_reply_input_ids.pop(channel_id, None)
                     started_at = discord.utils.snowflake_time(first_input_id) if first_input_id is not None else None
                     stats.record_reply("ticket_auto_replies", started_at, ticket_id=channel_id)
-                    if proposed_job is not None and not handoff_state_committed:
+                    if proposed_job is not None:
+                        if handoff_reason:
+                            proposed_job.mark_escalated_to_human()
                         investigation_job.apply_snapshot(proposed_job)
                         if proposed_history is not None:
                             replace_ticket_history(channel_id, proposed_history)
                     _retire_uncommitted_ticket_payload(channel_id)
+                    if handoff_reason:
+                        self.telegram_handoffs.queue_initial_ticket_handoff(
+                            channel_id, handoff_reason, OpeningTeamHandoff(
+                                summary=aggregated_text, support_reply=raw_final_reply,
+                                verified_evidence=flow_outcome.verified_evidence or [],
+                                discord_reply_id=getattr(sent_reply, "id", None),
+                                source_ids=[source.message_id for source in draft.sources if source.message_id is not None],
+                            ),
+                        )
                     if stop_reason == "boundary_stop":
                         reset_ticket_channel_for_terminal_reply(channel_id)
                     if channel_id in bug_report_debounce_channels:
@@ -1844,32 +1806,15 @@ class TicketBot(discord.Client):
                         persist_ticket_state(channel_id)
                 except discord.Forbidden:
                     logging.error(f"Missing permissions to send message in channel {channel_id}")
-                    if not handoff_state_committed:
-                        reset_ticket_codex_session(channel_id)
-                        mark_ticket_channel_stopped(
-                            channel_id,
-                            reason="runtime_error",
-                        )
+                    reset_ticket_codex_session(channel_id)
+                    mark_ticket_channel_stopped(channel_id, reason="runtime_error")
                 except Exception as e:
                     logging.error(f"Unexpected error occurred during or after calling send_long_message for channel {channel_id}: {e}", exc_info=True)
-                    if not handoff_state_committed:
-                        reset_ticket_codex_session(channel_id)
-                        mark_ticket_channel_stopped(
-                            channel_id,
-                            reason="runtime_error",
-                        )
+                    reset_ticket_codex_session(channel_id)
+                    mark_ticket_channel_stopped(channel_id, reason="runtime_error")
                     try:
                         await channel.send(
-                            (
-                                "Your request reached the support team, but I couldn't "
-                                "deliver my complete response here. You can add more "
-                                "details while you wait."
-                                if handoff_state_committed
-                                else (
-                                    "I couldn't deliver my complete response. Please continue "
-                                    "with the support team here."
-                                )
-                            ),
+                            "I couldn't deliver my complete response. Please continue with the support team here.",
                             suppress_embeds=True,
                         )
                     except Exception:
@@ -1902,6 +1847,8 @@ class TicketBot(discord.Client):
     def _revise_ticket_sources(self, channel_id: int, ids: set[int], edit: discord.RawMessageUpdateEvent | None = None) -> None:
         if self._ticket_category_id(channel_id) is not None:
             hydrate_ticket_state(channel_id)
+        if edit is None or {"content", "attachments"} & edit.data.keys():
+            self.telegram_handoffs.revise_opening_handoff(channel_id, ids)
         if channel_id in stopped_channels:
             return
         if read := self._initial_ticket_reads.get(channel_id):

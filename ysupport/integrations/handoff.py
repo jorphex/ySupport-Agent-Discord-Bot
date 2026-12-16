@@ -86,13 +86,18 @@ def strip_handoff_placeholder(text: str | None) -> str:
     return "\n".join(collapsed).strip()
 
 
+_TICKET_HANDOFF_PENDING = "I’ll ask the support team to follow up in this ticket."
+_TICKET_HANDOFF_UNCONFIRMED = "I couldn’t confirm the team notification. Please continue in this ticket."
+
+
 def build_user_handoff_reply(
     base_reply: str | None,
     *,
     location: Literal["ticket", "here"] = "ticket",
+    pending: bool = False,
 ) -> str:
     cleaned = strip_handoff_placeholder(base_reply)
-    follow_up = (
+    follow_up = _TICKET_HANDOFF_PENDING if pending else (
         "I've notified the support team about this. "
         f"They'll follow up {'in this ticket' if location == 'ticket' else 'here'}."
     )
@@ -102,6 +107,11 @@ def build_user_handoff_reply(
         return f"{cleaned} {follow_up}"
     return f"{cleaned}. {follow_up}"
 
+
+def apply_unconfirmed_ticket_handoff(text: str) -> str | None:
+    if text.endswith(_TICKET_HANDOFF_PENDING):
+        return text.removesuffix(_TICKET_HANDOFF_PENDING) + _TICKET_HANDOFF_UNCONFIRMED
+    return None
 
 def build_handoff_notice(
     *,

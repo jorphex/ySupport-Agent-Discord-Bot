@@ -110,7 +110,7 @@ async def clear_deleted_ticket_channel(channel: discord.abc.GuildChannel) -> Non
     await cancel_pending_ticket_task(channel.id)
     await cancel_handoff_delivery(channel.id)
     stats.forget_ticket(channel.id)
-    if notice is not None:
+    if notice is not None and notice.telegram_message_id:
         text = (build_dismissed_handoff_notice(notice.message_text or "")
                 if notice.status == "dismissed_pending_edit"
                 else build_archived_handoff_notice(notice.message_text or "Ticket closed. Replies disabled."))

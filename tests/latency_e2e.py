@@ -304,7 +304,7 @@ async def verify_bursts(root):
             for channel in (7204, 7205):
                 started.clear()
                 release.clear()
-                with patch('ysupport.bot.client._send_ticket_handoff_notice', new=AsyncMock()) as handoff:
+                with patch('ysupport.bot.telegram_handoff_controller._send_ticket_handoff_notice', new=AsyncMock()) as handoff:
                     await bot.on_message(message(channel, "withdraw", channel))
                     await eventually(started.is_set)
                     await bot.on_message(message(channel, "latest detail", channel + 10))
